@@ -305,7 +305,7 @@ jobs:
           path: repo
 
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   # Install and update through what was just published, from clean machines.
   installer:
