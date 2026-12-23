@@ -20,7 +20,7 @@
     "@aws-sdk/client-s3": "^3.1149.0",
     "@aws-sdk/s3-request-presigner": "^3.1149.0",
     "@fastify/cors": "^11.3.1",
-    "@fastify/static": "^10.1.6",
+    "@fastify/static": "^11.0.0",
     "@lookout/shared": "*",
     "@sentry/node": "^11.6.0",
     "drizzle-orm": "^0.45.4",
