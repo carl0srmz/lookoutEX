@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+# The hosted recorder's build, dropped in beside the committed landing page.
+# Produced by Dockerfile.server (or `npm run build -w clients/hosted` plus a
+# copy) — never committed.
+packages/server/public/session/
+
+# Environment
+.env
+*.local
+
+# Rust: the recording engine and Lookout Native (GPUI)
+crates/target/
+clients/native/target/
+
+# Env files, including the editor/tooling backups that are easy to commit by
+# accident (.env itself is covered above).
+.env.bak
+.env.*.bak
+*.env.bak
+
+# Drizzle generated migrations are committed, but the meta folder is not needed
+# (optional — remove this line if you want to commit migration metadata)
+
+# IDE / tools
+.playwright-mcp/
+.claude/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store

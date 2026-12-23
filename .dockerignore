@@ -1,0 +1,14 @@
+.env
+.env.*
+.git
+.github
+.claude
+.vscode
+.idea
+node_modules
+crates/target
+clients/native/target
+docs
+*.md
+.DS_Store
+.dockerignore

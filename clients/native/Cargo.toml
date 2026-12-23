@@ -1,0 +1,38 @@
+# Lookout Phoenix — the native (GPUI) Lookout desktop app.
+#
+# A workspace of its own so the GPUI dependency tree stays out of the engine's
+# (and the browser recorder's wasm) build. The recording engine is lookout-core
+# and the three platform-free crates under crates/ at the repo root, pulled in
+# by path.
+[workspace]
+members = ["crates/lookout-native", "crates/lookout-dev-server", "crates/lookout-update", "crates/lookout-update-tool"]
+resolver = "2"
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+# GPUI is unusable unoptimised (a heavy frame goes from ~13ms to ~127ms), so
+# dependencies build optimised even in dev; our own crate stays fast to compile.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+# Vendored GPUI crates, patched so video frames can be drawn as GPU surfaces
+# on every platform (upstream only implements `PaintSurface` on macOS). See
+# vendor/PATCHES.md for exactly what changed against the crates.io release.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
