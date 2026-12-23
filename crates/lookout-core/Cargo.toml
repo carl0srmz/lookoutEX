@@ -52,7 +52,7 @@ objc2-core-video = { version = "0.3.2", features = ["CVPixelBuffer", "CVBuffer",
 block2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     # The focused window's visible frame (activity.rs).
     "Win32_Graphics_Dwm",
