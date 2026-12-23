@@ -136,7 +136,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           workspaces: "./clients/native -> target"
           shared-key: native-${{ matrix.target }}
