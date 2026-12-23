@@ -1,4 +1,4 @@
-FROM node:24-alpine AS builder
+FROM node:25-alpine AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
@@ -28,7 +28,7 @@ COPY crates crates
 COPY packages/wasm/build.sh packages/wasm/
 RUN bash packages/wasm/build.sh
 
-FROM node:24-alpine AS recorder
+FROM node:25-alpine AS recorder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
@@ -47,7 +47,7 @@ COPY --from=builder /app/packages/shared/dist packages/shared/dist
 RUN npm run build -w clients/react
 RUN npm run build -w clients/hosted
 
-FROM node:24-alpine
+FROM node:25-alpine
 WORKDIR /app
 COPY --from=builder /app/packages/server/dist ./dist
 COPY --from=builder /app/packages/server/public ./public
