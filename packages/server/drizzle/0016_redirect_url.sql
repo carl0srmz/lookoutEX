@@ -1,1 +1,0 @@
-ALTER TABLE "sessions" ADD COLUMN "redirect_url" text;

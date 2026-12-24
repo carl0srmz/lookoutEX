@@ -1,0 +1,21 @@
+[package]
+name = "lookoutex-core"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+xcap = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+fast_image_resize = "6"
+tokio = { version = "1", features = ["full"] }
+base64 = "0.23"
+log = "0.4"
+ashpd = { version = "0.13", default-features = false, features = ["screencast", "async-io"] }
+futures-util = "0.3"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+xcb = { version = "1.7", features = ["randr"] }
