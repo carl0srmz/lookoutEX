@@ -33,7 +33,7 @@ zed-rev = "08cbb88a152c3751a43e853425a70e9f631a5918"
 
 [features]
 bench-support = ["gpui/bench-support"]
-default = []
+default = ["runtime_shaders"]
 font-kit = [
     "dep:font-kit",
     "dep:core-text",
@@ -263,7 +263,7 @@ features = [
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.thiserror]
 version = "2.0.12"
 
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies.cbindgen]
+[build-dependencies.cbindgen]
 version = "0.28.0"
 default-features = false
 

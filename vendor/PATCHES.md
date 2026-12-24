@@ -37,6 +37,8 @@ from `gpui-pre` (5 MB, not needed), and so were its `[[example]]` entries in
   `SurfaceSourceId` and re-uploads only when the frame's `generation`
   changes; `PrimitiveBatch::Surfaces` draws them. Unused sources are freed
   each frame.
+- `wgpu_context.rs`: without a GPU, OpenGL's software renderer is tried before
+  Vulkan's, whose window stays black on Ubuntu 22.04 (X11).
 
 ## gpui-pre-windows
 
@@ -101,6 +103,18 @@ The crates.io 0.3.10 release, vendored only for this patch:
   cycle. Only type-checked from Linux (`lookout-maccheck`) so far: check with
   VoiceOver (focus a text field, ⌘-Tab away and back; VoiceOver should land
   on the field, not the window). Drop the patch once upstream fixes #66691.
+
+## Cross-building (LookoutEX)
+
+- `gpui-pre-windows`: the HLSL is embedded and compiled at startup by the
+  system's `d3dcompiler_47.dll`, instead of by `fxc.exe` at build time.
+  Direct Manipulation (touchpad gestures) and `GetMatchingFonts` have
+  fallbacks, as Wine lacks them.
+- `gpui-pre-windows`: DirectComposition is probed at startup and left out if
+  it is missing.
+- `gpui-pre-apple`: `build.rs` goes by the target rather than the host, and
+  `runtime_shaders` is on, so Metal compiles the shaders at startup and no
+  Xcode is needed.
 
 ## Upgrading GPUI
 

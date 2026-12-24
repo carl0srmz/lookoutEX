@@ -7,11 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gstreamer as gst;
-use gstreamer::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::recorder::{FPS, run_to_end};
+use crate::mp4;
+use crate::recorder::FPS;
 use crate::store::APP_ID;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -22,6 +21,8 @@ pub struct State {
     /// Set by the first frame; later ones are fitted to it.
     pub size: Option<(u32, u32)>,
     pub camera: Option<String>,
+    /// Bytes of video known to be whole. Anything after was cut off mid-write.
+    pub bytes: Option<u64>,
 }
 
 /// An open recording. Holding it holds the lock, so no second copy of the app
@@ -33,7 +34,7 @@ pub struct Session {
 }
 
 pub fn root() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(APP_ID).join("recordings")
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_ID).join("recordings")
 }
 
 pub fn videos() -> PathBuf {
@@ -106,17 +107,32 @@ impl Session {
         Duration::from_millis(self.state.elapsed_ms)
     }
 
-    /// Flush the video, then replace the state file in one step.
+    /// Drop a frame that was cut off mid-write.
+    pub fn trim(&self) -> Result<(), String> {
+        let trim = |bytes| -> std::io::Result<()> {
+            let video = File::options().write(true).open(self.video())?;
+            if video.metadata()?.len() > bytes { video.set_len(bytes) } else { Ok(()) }
+        };
+        self.state.bytes.map_or(Ok(()), trim).map_err(|e| format!("Couldn't open the recording: {e}"))
+    }
+
+    /// Replace the state file in one step.
     pub fn save(&self) -> Result<(), String> {
         let write = || -> std::io::Result<()> {
-            if let Ok(video) = File::open(self.video()) {
-                video.sync_data()?;
-            }
             let tmp = self.dir.join("state.tmp");
             let mut file = File::create(&tmp)?;
             file.write_all(&serde_json::to_vec(&self.state)?)?;
             file.sync_data()?;
-            fs::rename(tmp, self.dir.join("state.json"))
+            let mut tries = 0;
+            // On Windows this fails while, say, an antivirus has the old file open.
+            while let Err(e) = fs::rename(&tmp, self.dir.join("state.json")) {
+                tries += 1;
+                if !cfg!(windows) || tries > 20 {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
         };
         write().map_err(|e| format!("Couldn't save the recording: {e}"))
     }
@@ -124,14 +140,22 @@ impl Session {
     /// Delete a recording that never got a frame.
     pub fn discard_if_empty(self) {
         if self.state.frames == 0 {
-            let _ = fs::remove_dir_all(&self.dir);
+            self.delete();
+        }
+    }
+
+    fn delete(self) {
+        let Self { dir, _lock, .. } = self;
+        // Windows won't delete a file that is still open.
+        drop(_lock);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            log::warn!("couldn't remove {}: {e}", dir.display());
         }
     }
 
     /// Write the MP4 into `videos`, then delete the unfinished recording. On
     /// failure the recording is kept.
     pub fn finalize(self, videos: &Path) -> Result<PathBuf, String> {
-        gst::init().map_err(|e| e.to_string())?;
         fs::create_dir_all(videos).map_err(|e| e.to_string())?;
         let stem = name(&self.dir);
         let out = videos.join(format!("{stem}.mp4"));
@@ -139,47 +163,14 @@ impl Session {
             return Err(format!("{} already exists.", out.display()));
         }
         let partial = videos.join(format!("{stem}.partial"));
-        let pipeline = gst::parse::launch(
-            "filesrc name=in ! h264parse name=parse ! video/x-h264,stream-format=avc,alignment=au ! \
-             mp4mux faststart=true ! filesink name=out",
-        )
-        .map_err(|e| e.to_string())?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "not a pipeline")?;
-        let set = |element: &str, path: &Path| -> Result<(), String> {
-            let path = path.to_str().ok_or("path is not UTF-8")?;
-            pipeline.by_name(element).ok_or("missing element")?.set_property("location", path);
-            Ok(())
-        };
-        set("in", &self.video())?;
-        set("out", &partial)?;
-        // A raw stream has no timestamps: number the frames.
-        let count = std::sync::atomic::AtomicU64::new(0);
-        pipeline
-            .by_name("parse")
-            .and_then(|p| p.static_pad("src"))
-            .ok_or("no parser pad")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
-                    let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let at = |n: u64| gst::ClockTime::from_nseconds(n * 1_000_000_000 / FPS);
-                    let buffer = buffer.make_mut();
-                    buffer.set_pts(at(n));
-                    buffer.set_dts(at(n));
-                    buffer.set_duration(at(1));
-                }
-                gst::PadProbeReturn::Ok
-            });
-        let result = pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| e.to_string())
-            .and_then(|_| run_to_end(&pipeline));
-        let _ = pipeline.set_state(gst::State::Null);
-        result?;
-        fs::rename(&partial, &out).map_err(|e| e.to_string())?;
-        if let Err(e) = fs::remove_dir_all(&self.dir) {
-            log::warn!("couldn't remove {}: {e}", self.dir.display());
+        self.trim()?;
+        let (w, h) = self.state.size.ok_or("The recording has no video in it.")?;
+        if let Err(e) = mp4::wrap(&self.video(), &partial, (w & !1, h & !1), FPS as u32) {
+            let _ = fs::remove_file(&partial);
+            return Err(e);
         }
+        fs::rename(&partial, &out).map_err(|e| e.to_string())?;
+        self.delete();
         Ok(out)
     }
 }

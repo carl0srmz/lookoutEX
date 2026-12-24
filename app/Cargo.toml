@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 gpui-kit = { version = "=0.8.1", default-features = false }
 lookoutex-core = { path = "../core" }
@@ -20,6 +23,31 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 parking_lot = "0.12"
 log = "0.4"
 env_logger = "0.11"
-gstreamer = "0.25"
-gstreamer-app = "0.25"
 livesplit-core = { version = "0.13", default-features = false, features = ["std", "software-rendering"] }
+openh264 = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l = "0.14"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSError", "NSValue"] }
+objc2-av-foundation = { version = "0.3", features = [
+    "block2", "dispatch2", "objc2-core-media", "objc2-core-video",
+    "AVCaptureDevice", "AVCaptureInput", "AVCaptureSession", "AVCaptureOutputBase", "AVCaptureVideoDataOutput",
+    "AVMediaFormat",
+] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMBase", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVPixelFormatDescription", "CVBase"] }
+block2 = "0.6"
+dispatch2 = "0.3"

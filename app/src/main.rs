@@ -2,11 +2,14 @@
 
 // The component library offers more than these three screens use.
 #![allow(dead_code)]
+// No console window behind the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod assets;
 mod images;
 mod motion;
+mod mp4;
 mod platform;
 mod recorder;
 mod screens;
@@ -24,7 +27,7 @@ use std::time::Duration;
 
 use gpui_kit::gpui::{
     AnyElement, ElementId, InteractiveElement, StatefulInteractiveElement, SharedString,
-    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, RenderImage, Styled,
+    App, AppContext, Bounds, Context, Decorations, Entity, IntoElement, MouseButton, ParentElement, Render, RenderImage, Styled,
     TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 
@@ -323,7 +326,9 @@ impl Main {
                         .gap(px(12.0))
                         .p(px(20.0))
                         .rounded(px(12.0))
-                        .bg(t.bg_surface)
+                        .bg(t.bg_body)
+                        .border_1()
+                        .border_color(t.border_default)
                         .child(div().ts(16.0).w600().child("You have an unfinished recording"))
                         .child(div().ts(12.0).text_color(t.text_secondary).child(format!("{name} · {} recorded", clock(state.elapsed_ms))))
                         .children((more > 0).then(|| div().ts(12.0).text_color(t.text_tertiary).child(format!("and {more} more"))))
@@ -395,10 +400,42 @@ fn settings(cx: &mut Context<Main>) -> impl IntoElement + use<> {
         )
 }
 
+/// Our own title bar, where the desktop leaves drawing one to the app (GNOME).
+fn title_bar(window: &Window, t: &Theme) -> Option<impl IntoElement + use<>> {
+    if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+        return None;
+    }
+    let control = |id: &'static str, label: &'static str, name: &'static str| {
+        Button::new(id, label).aria_label(name).variant(Variant::Ghost).size(BtnSize::Sm)
+    };
+    Some(
+        div()
+            .id("title-bar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .pl(px(12.0))
+            .pr(px(4.0))
+            .h(px(36.0))
+            .bg(t.bg_surface)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(div().flex_1().ts(13.0).w600().child("LookoutEX"))
+            .child(
+                div()
+                    .flex()
+                    // Pressing a button isn't dragging the window.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(control("minimize", "–", "Minimize").on_click(|_, window, _| window.minimize_window()))
+                    .child(control("close", "×", "Close").on_click(|_, window, _| window.remove_window())),
+            ),
+    )
+}
+
 impl Render for Main {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
         let root = div().relative().size_full().bg(t.bg_body).text_color(t.text_primary).flex().flex_col();
+        let root = root.children(title_bar(window, &t));
         let column = || div().size_full().max_w(px(480.0)).mx_auto().p(px(16.0)).flex().flex_col().gap(px(12.0)).items_center();
         let notice = self.notice.clone().map(|n| div().p(px(12.0)).ts(12.0).text_color(t.text_error).child(n));
         match &self.screen {
@@ -493,7 +530,35 @@ impl Render for Main {
     }
 }
 
+/// The menu bar, which is where Cmd+Q comes from.
+#[cfg(target_os = "macos")]
+fn app_menu(cx: &mut App) {
+    use gpui_kit::gpui::{self, KeyBinding, Menu, MenuItem};
+    gpui::actions!(lookoutex, [Quit]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([Menu::new("LookoutEX").items([MenuItem::action("Quit LookoutEX", Quit)])]);
+}
+
+/// The AppImage's fallback libraries are for this process, not for the video
+/// player or file manager it opens.
+#[cfg(target_os = "linux")]
+fn restore_library_path() {
+    let Some(path) = std::env::var_os("LOOKOUTEX_LD_LIBRARY_PATH") else { return };
+    // SAFETY: called before any other thread exists.
+    unsafe {
+        std::env::remove_var("LOOKOUTEX_LD_LIBRARY_PATH");
+        if path.is_empty() {
+            std::env::remove_var("LD_LIBRARY_PATH");
+        } else {
+            std::env::set_var("LD_LIBRARY_PATH", path);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    restore_library_path();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     let rt = runtime.handle().clone();
@@ -507,6 +572,8 @@ fn main() {
         cx.set_global(theme::Theme::dark());
         app::init(cx, rt.clone());
         ui::focus::install(cx);
+        #[cfg(target_os = "macos")]
+        app_menu(cx);
         // Closing the window quits; dropping a live recording finishes its file.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

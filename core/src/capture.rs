@@ -1,4 +1,4 @@
-use crate::{CaptureResult, CaptureSource};
+use crate::{CaptureResult, CaptureSource, Streams};
 use image::codecs::jpeg::JpegEncoder;
 use image::DynamicImage;
 #[cfg(target_os = "macos")]
@@ -131,7 +131,7 @@ fn get_monitor_screen_bounds(monitor_id: u32) -> Option<(f64, f64, f64, f64)> {
 
 fn capture_to_dynamic_image(
     source: &CaptureSource,
-    #[allow(unused_variables)] pipewire_fds: &std::collections::HashMap<u32, i32>,
+    #[allow(unused_variables)] streams: &Streams,
 ) -> Result<DynamicImage, String> {
     let img = match source {
         CaptureSource::Monitor { id } => {
@@ -175,13 +175,8 @@ fn capture_to_dynamic_image(
         CaptureSource::PipeWire { id } => {
             #[cfg(target_os = "linux")]
             {
-                let fd = pipewire_fds.get(id).copied().ok_or_else(|| {
-                    format!(
-                        "PipeWire fd not found for node {}. Did you request screencast first?",
-                        id
-                    )
-                })?;
-                let img = crate::pipewire::capture_pipewire_node(*id, fd)?;
+                let stream = streams.get(id).ok_or("This screen is no longer shared.")?;
+                let img = DynamicImage::ImageRgba8(stream.grab()?);
                 return Ok(crate::crop::auto_crop_black_borders(img));
             }
             #[cfg(not(target_os = "linux"))]
@@ -200,10 +195,10 @@ fn capture_to_dynamic_image(
 /// Capture a source and apply blacklist redaction for monitor captures.
 fn capture_to_dynamic_image_with_blacklist(
     source: &CaptureSource,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
     blacklisted_apps: &[String],
 ) -> Result<DynamicImage, String> {
-    let mut dynamic = capture_to_dynamic_image(source, pipewire_fds)?;
+    let mut dynamic = capture_to_dynamic_image(source, streams)?;
 
     // Only apply redaction for monitor captures with a non-empty blacklist
     if let CaptureSource::Monitor { id } = source {
@@ -400,12 +395,12 @@ pub fn take_screenshot_image_with_blacklist(
     source: CaptureSource,
     max_width: u32,
     max_height: u32,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
     blacklisted_apps: &[String],
     quality: ResizeQuality,
 ) -> Result<DynamicImage, String> {
     let mut dynamic =
-        capture_to_dynamic_image_with_blacklist(&source, pipewire_fds, blacklisted_apps)?;
+        capture_to_dynamic_image_with_blacklist(&source, streams, blacklisted_apps)?;
 
     if dynamic.width() <= 2 || dynamic.height() <= 2 {
         return Err("Source is minimized or invisible".to_string());
@@ -428,7 +423,7 @@ pub fn take_screenshot_raw_with_blacklist(
     max_width: u32,
     max_height: u32,
     jpeg_quality: u8,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
     blacklisted_apps: &[String],
     quality: ResizeQuality,
 ) -> Result<RawCaptureResult, String> {
@@ -436,7 +431,7 @@ pub fn take_screenshot_raw_with_blacklist(
         source,
         max_width,
         max_height,
-        pipewire_fds,
+        streams,
         blacklisted_apps,
         quality,
     )?;
@@ -449,14 +444,14 @@ pub fn take_screenshot(
     max_width: u32,
     max_height: u32,
     jpeg_quality: u8,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
 ) -> Result<CaptureResult, String> {
     let raw = take_screenshot_raw_with_blacklist(
         source,
         max_width,
         max_height,
         jpeg_quality,
-        pipewire_fds,
+        streams,
         &[],
         // The legacy one-shot command. Nothing calls it today, and a
         // screenshot someone later wires to an upload should not silently
@@ -484,7 +479,7 @@ pub fn take_stitched_screenshots_image_with_blacklist(
     sources: &[CaptureSource],
     max_width: u32,
     max_height: u32,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
     blacklisted_apps: &[String],
     quality: ResizeQuality,
 ) -> Result<DynamicImage, String> {
@@ -497,7 +492,7 @@ pub fn take_stitched_screenshots_image_with_blacklist(
             sources[0].clone(),
             max_width,
             max_height,
-            pipewire_fds,
+            streams,
             blacklisted_apps,
             quality,
         );
@@ -506,7 +501,7 @@ pub fn take_stitched_screenshots_image_with_blacklist(
     let mut images = Vec::new();
     for source in sources {
         if let Ok(img) =
-            capture_to_dynamic_image_with_blacklist(source, pipewire_fds, blacklisted_apps)
+            capture_to_dynamic_image_with_blacklist(source, streams, blacklisted_apps)
         {
             // Drop ghost artifacts from closed/minimized windows (OS sometimes returns 1x1 buffers)
             if img.width() > 2 && img.height() > 2 {
@@ -580,7 +575,7 @@ pub fn take_stitched_screenshots_raw_with_blacklist(
     max_width: u32,
     max_height: u32,
     jpeg_quality: u8,
-    pipewire_fds: &std::collections::HashMap<u32, i32>,
+    streams: &Streams,
     blacklisted_apps: &[String],
     quality: ResizeQuality,
 ) -> Result<RawCaptureResult, String> {
@@ -588,7 +583,7 @@ pub fn take_stitched_screenshots_raw_with_blacklist(
         sources,
         max_width,
         max_height,
-        pipewire_fds,
+        streams,
         blacklisted_apps,
         quality,
     )?;
@@ -838,7 +833,7 @@ mod tests {
             }
         };
         let source = CaptureSource::Monitor { id: monitor_id };
-        let fds = std::collections::HashMap::new();
+        let fds = Default::default();
 
         // Warm up one-time allocations (GDI/driver init, allocator pools).
         for _ in 0..3 {

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use collections::HashMap;
-use gpui_util::{ResultExt, maybe};
+use gpui_util::ResultExt;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use windows::{
     Win32::{
@@ -483,42 +483,39 @@ impl DirectWriteState {
         };
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let font = unsafe {
-            fontset
-                .GetMatchingFonts(
-                    &font_family_h,
-                    font_weight_to_dwrite(weight),
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    font_style_to_dwrite(style),
-                )
-                .log_err()?
+        let (weight, style) = (font_weight_to_dwrite(weight), font_style_to_dwrite(style));
+        let matching = unsafe {
+            fontset.GetMatchingFonts(&font_family_h, weight, DWRITE_FONT_STRETCH_NORMAL, style)
         };
-        let total_number = unsafe { font.GetFontCount() };
-        for index in 0..total_number {
-            let res = maybe!({
-                let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
-                let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
-                let direct_write_features =
-                    unsafe { Self::generate_font_features(factory, features).log_err()? };
-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-                        .log_err()
-                        .flatten()
-                });
-                let font_info = FontInfo {
-                    font_family_h: font_family_h.clone(),
-                    font_face,
-                    features: direct_write_features,
-                    fallbacks,
-                    font_collection: collection.clone(),
-                };
-                Some(font_info)
-            });
-            if res.is_some() {
-                return res;
-            }
-        }
-        None
+        let font_face = match matching {
+            Ok(fonts) => (0..unsafe { fonts.GetFontCount() }).find_map(|index| unsafe {
+                fonts.GetFontFaceReference(index).log_err()?.CreateFontFace().log_err()
+            })?,
+            // LookoutEX patch: Wine has the older way only.
+            Err(_) => unsafe {
+                let (mut index, mut exists) = (0, false.into());
+                collection.FindFamilyName(&font_family_h, &mut index, &mut exists).log_err()?;
+                if !exists.as_bool() {
+                    return None;
+                }
+                let family: IDWriteFontFamily = collection.cast::<IDWriteFontCollection>().log_err()?.GetFontFamily(index).log_err()?;
+                let font = family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style).log_err()?;
+                font.CreateFontFace().log_err()?.cast().log_err()?
+            },
+        };
+        let features = unsafe { Self::generate_font_features(factory, features).log_err()? };
+        let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+            Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
+                .log_err()
+                .flatten()
+        });
+        Some(FontInfo {
+            font_family_h,
+            font_face,
+            features,
+            fallbacks,
+            font_collection: collection.clone(),
+        })
     }
 
     fn layout_line(

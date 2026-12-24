@@ -41,17 +41,8 @@ pub struct ScreencastSession {
     id: u64,
     /// PipeWire nodes this session owns.
     node_ids: Vec<u32>,
-    /// Our end of the PipeWire socket. Owned, so it closes exactly once.
-    fd: std::os::fd::OwnedFd,
+    remote: crate::pipewire::Remote,
     close_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-#[cfg(target_os = "linux")]
-impl ScreencastSession {
-    fn raw_fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        self.fd.as_raw_fd()
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -62,7 +53,6 @@ impl Drop for ScreencastSession {
             // once the session is closed — nothing left to ask for.
             let _ = tx.send(());
         }
-        // `fd` closes with the OwnedFd.
     }
 }
 
@@ -268,25 +258,6 @@ async fn open_portal_session(
     }
 }
 
-/// Rebuild the node → fd map the capture path reads, from the live session
-/// list. Nodes whose session is gone drop out, so a capture can never reach
-/// for an fd we've already closed.
-#[cfg(target_os = "linux")]
-fn rebuild_fd_map(state: &Core) {
-    let sessions = match state.screencast_sessions.lock() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if let Ok(mut fds) = state.pipewire_fds.lock() {
-        fds.clear();
-        for session in sessions.iter() {
-            for node in &session.node_ids {
-                fds.insert(*node, session.raw_fd());
-            }
-        }
-    }
-}
-
 /// Drop one session after the compositor closed it, and tell the webview —
 /// the capture loop is streaming from a node that no longer exists.
 #[cfg(target_os = "linux")]
@@ -294,11 +265,20 @@ fn on_session_revoked(core: &Core, id: u64, node_ids: Vec<u32>) {
     if let Ok(mut sessions) = core.screencast_sessions.lock() {
         sessions.retain(|s| s.id != id);
     }
-    rebuild_fd_map(core);
     (core.on_revoked)(node_ids);
 }
 
 impl Core {
+    /// Where every live stream's frames are.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn streams(&self) -> crate::Streams {
+        let sessions = self.screencast_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.iter().flat_map(|s| s.remote.slots.clone()).collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn streams(&self) -> crate::Streams {}
+
     /// Replace all existing screencast sources with a fresh portal session.
     /// `restore_token` (from an earlier [`Cast`]) reopens what was shared
     /// then, skipping the portal's dialog where the desktop allows.
@@ -323,12 +303,11 @@ impl Core {
                 sessions.clear();
                 sessions.push(ScreencastSession {
                     id,
+                    remote: crate::pipewire::Remote::open(fd, &node_ids),
                     node_ids,
-                    fd,
                     close_tx: Some(close_tx),
                 });
             }
-            rebuild_fd_map(state);
 
             Ok(cast)
         }
@@ -354,12 +333,11 @@ impl Core {
             if let Ok(mut sessions) = state.screencast_sessions.lock() {
                 sessions.push(ScreencastSession {
                     id,
+                    remote: crate::pipewire::Remote::open(fd, &node_ids),
                     node_ids,
-                    fd,
                     close_tx: Some(close_tx),
                 });
             }
-            rebuild_fd_map(state);
 
             Ok(cast)
         }
@@ -383,7 +361,6 @@ impl Core {
                     wanted
                 });
             }
-            rebuild_fd_map(self);
         }
     }
 
@@ -402,9 +379,6 @@ impl Core {
                     log::info!("[screencast] releasing {} session(s)", sessions.len());
                 }
                 sessions.clear();
-            }
-            if let Ok(mut fds) = state.pipewire_fds.lock() {
-                fds.clear();
             }
         }
     }

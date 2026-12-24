@@ -1,375 +1,313 @@
-#[cfg(target_os = "linux")]
-pub fn capture_pipewire_node(
-    node_id: u32,
-    fd: std::os::fd::RawFd,
-) -> Result<image::DynamicImage, String> {
-    // The CPU capture path does not need alpha. Letting videoconvert choose
-    // the source format prefers BGRA on some compositors, where allocation
-    // can fail even though the same stream supplies BGRx in shared memory.
-    // Keep the unrestricted path for portals that only offer other formats.
-    capture_pipewire_node_with_caps(node_id, fd, "video/x-raw,format=BGRx")
-        .or_else(|preferred_error| {
-            capture_pipewire_node_with_caps(node_id, fd, "video/x-raw").map_err(|fallback_error| {
-                format!("{preferred_error}; fallback capture: {fallback_error}")
-            })
-        })
+//! Screens and windows shared through the desktop portal, as a PipeWire
+//! client. One connection per portal session (its socket carries only one),
+//! open for as long as the share is, keeping each stream's newest frame:
+//! compositors only send a frame when something on screen changes.
+
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use pipewire as pw;
+use pw::spa;
+use pw::spa::param::video::VideoFormat;
+
+/// A stream's newest frame, or why there is none.
+#[derive(Default)]
+pub struct Slot {
+    state: Mutex<State>,
+    changed: Condvar,
 }
 
-/// Everything after the source caps: shared with the tests, which feed it
-/// from an appsrc instead of a portal stream.
-#[cfg(target_os = "linux")]
-const CONVERT_TO_SINK: &str =
-    "videoconvert ! video/x-raw,format=RGBA ! appsink name=sink max-buffers=1 drop=true";
+#[derive(Default)]
+struct State {
+    frame: Option<Arc<Frame>>,
+    error: Option<String>,
+}
 
-#[cfg(target_os = "linux")]
-pub(crate) fn capture_pipewire_node_with_caps(
-    node_id: u32,
-    fd: std::os::fd::RawFd,
-    source_caps: &str,
-) -> Result<image::DynamicImage, String> {
-    use gstreamer::prelude::*;
+struct Frame {
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: VideoFormat,
+    data: Vec<u8>,
+}
 
-    gstreamer::init().map_err(|e| format!("Failed to init gstreamer: {}", e))?;
+/// Where each live stream's frames are, by node id.
+pub type Slots = HashMap<u32, Arc<Slot>>;
 
-    let pipeline_str = format!(
-        "pipewiresrc name=src fd={} path={} ! {source_caps} ! {CONVERT_TO_SINK}",
-        fd, node_id
-    );
-
-    let pipeline = gstreamer::parse::launch(&pipeline_str)
-        .map_err(|e| format!("Failed to create pipeline: {}", e))?
-        .downcast::<gstreamer::Pipeline>()
-        .map_err(|_| "Expected a pipeline".to_string())?;
-
-    let src_pad = pipeline
-        .by_name("src")
-        .and_then(|src| src.static_pad("src"))
-        .ok_or_else(|| "Failed to get pipewiresrc pad".to_string())?;
-    drop_frames_without_a_picture(&src_pad);
-
-    let appsink = pipeline
-        .by_name("sink")
-        .ok_or_else(|| "Failed to get appsink".to_string())?
-        .downcast::<gstreamer_app::AppSink>()
-        .map_err(|_| "Not an appsink".to_string())?;
-
-    if let Err(e) = pipeline.set_state(gstreamer::State::Playing) {
-        // Read the bus before NULL flushes it, and tear down even a partially
-        // started pipeline. The state-change error alone hides the cause.
-        let error = pipeline_error(&pipeline, &format!("Failed to set playing: {e}"), node_id);
-        let _ = pipeline.set_state(gstreamer::State::Null);
-        return Err(error);
+impl Slot {
+    fn set(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.changed.notify_all();
     }
 
-    // Wait up to 2 seconds for a frame. Buffers without a picture never get
-    // this far (see drop_frames_without_a_picture), so the first sample is a
-    // real one.
-    let sample = appsink.try_pull_sample(gstreamer::ClockTime::from_seconds(2));
-
-    // Tear down BEFORE bailing on a timeout: an early return here used to
-    // drop the pipeline still PLAYING, stranding its streaming threads and
-    // PipeWire stream — a leak per failed capture.
-    let capture_error = sample.is_none().then(|| {
-        pipeline_error(&pipeline, "Failed to pull sample within timeout", node_id)
-    });
-    let stopped = pipeline.set_state(gstreamer::State::Null);
-
-    let sample = sample.ok_or_else(|| capture_error.unwrap())?;
-    stopped.map_err(|e| format!("Failed to stop pipeline: {}", e))?;
-
-    let buffer = sample
-        .buffer()
-        .ok_or_else(|| "Sample has no buffer".to_string())?;
-    let caps = sample
-        .caps()
-        .ok_or_else(|| "Sample has no caps".to_string())?;
-    let structure = caps
-        .structure(0)
-        .ok_or_else(|| "Caps have no structure".to_string())?;
-
-    let width = structure
-        .get::<i32>("width")
-        .map_err(|_| "No width".to_string())?;
-    let height = structure
-        .get::<i32>("height")
-        .map_err(|_| "No height".to_string())?;
-
-    let map = buffer
-        .map_readable()
-        .map_err(|_| "Failed to map buffer".to_string())?;
-
-    let img = image::RgbaImage::from_raw(width as u32, height as u32, map.as_slice().to_vec())
-        .ok_or_else(|| "Failed to create image from raw bytes".to_string())?;
-
-    Ok(image::DynamicImage::ImageRgba8(img))
-}
-
-/// Drop every buffer on `pad` that does not hold a whole frame for the
-/// pad's caps, before `videoconvert` sees it.
-///
-/// With the portal's cursor "metadata" mode, mutter sends cursor-only
-/// buffers whose chunk is empty. pipewiresrc up to 1.4 (Ubuntu 26.04) still
-/// pushes them, as a buffer with no memory. `videoconvert` cannot map that,
-/// logs "invalid video buffer received", and pushes its output buffer
-/// anyway, never written. That output is a fresh allocation: zero pages
-/// (a pure black frame) or recycled heap still holding an older frame at
-/// another address (the screen shown shifted sideways and wrapped). With
-/// `max-buffers=1 drop=true` such a buffer also replaces the good frame the
-/// appsink was holding. Checking after conversion cannot catch it, because
-/// the converted buffer always has the full size.
-///
-/// Crop metadata goes too. `videoconvert` ignores it anyway, and the black
-/// border it describes is removed by `crop::auto_crop_black_borders`.
-#[cfg(target_os = "linux")]
-fn drop_frames_without_a_picture(pad: &gstreamer::Pad) {
-    use gstreamer::prelude::*;
-
-    pad.add_probe(gstreamer::PadProbeType::BUFFER, |pad, info| {
-        let Some(gstreamer::PadProbeData::Buffer(buffer)) = &mut info.data else {
-            return gstreamer::PadProbeReturn::Ok;
-        };
-        let info = pad
-            .current_caps()
-            .and_then(|caps| gstreamer_video::VideoInfo::from_caps(&caps).ok());
-        let whole = info.as_ref().is_some_and(|info| holds_whole_frame(buffer, info));
-        if !whole {
-            return gstreamer::PadProbeReturn::Drop;
-        }
-        if buffer.meta::<gstreamer_video::VideoCropMeta>().is_some() {
-            let buffer = buffer.make_mut();
-            while let Some(meta) = buffer.meta_mut::<gstreamer_video::VideoCropMeta>() {
-                if meta.remove().is_err() {
-                    break;
-                }
+    /// The newest frame. A share that was only just opened gets a moment to
+    /// deliver its first.
+    pub fn grab(&self) -> Result<RgbaImage, String> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(error) = &state.error {
+                return Err(format!("The screen share ended: {error}"));
             }
+            if let Some(frame) = &state.frame {
+                let frame = frame.clone();
+                drop(state);
+                return to_rgba(&frame);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("The shared screen hasn't sent a picture yet.".into());
+            }
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        gstreamer::PadProbeReturn::Ok
-    });
+    }
 }
 
-/// Does `buffer` carry every byte of every plane `info` describes, laid
-/// out by its video meta when it has one? Also rejects buffers the producer
-/// marked corrupted.
-#[cfg(target_os = "linux")]
-fn holds_whole_frame(buffer: &gstreamer::BufferRef, info: &gstreamer_video::VideoInfo) -> bool {
-    if buffer.n_memory() == 0
-        || buffer.size() == 0
-        || buffer.flags().intersects(gstreamer::BufferFlags::CORRUPTED | gstreamer::BufferFlags::GAP)
-    {
-        return false;
+/// A live connection. Dropping it closes the streams.
+pub struct Remote {
+    pub slots: Slots,
+    quit: pw::channel::Sender<()>,
+}
+
+impl Remote {
+    pub fn open(fd: OwnedFd, nodes: &[u32]) -> Self {
+        let slots: Slots = nodes.iter().map(|n| (*n, Arc::default())).collect();
+        let (quit, quit_rx) = pw::channel::channel();
+        let theirs = slots.clone();
+        std::thread::spawn(move || {
+            let result = run(fd, &theirs, quit_rx);
+            let error = result.err().unwrap_or_else(|| "it was closed".into());
+            for slot in theirs.values() {
+                slot.set(|s| s.error = Some(s.error.take().unwrap_or(error.clone())));
+            }
+        });
+        Self { slots, quit }
     }
-    let size = buffer.size();
-    let Some(meta) = buffer.meta::<gstreamer_video::VideoMeta>() else {
-        return size >= info.size();
-    };
-    if meta.width() != info.width() || meta.height() != info.height() || meta.n_planes() != info.n_planes() {
-        return false;
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        let _ = self.quit.send(());
     }
-    let finfo = info.format_info();
-    (0..info.n_planes() as usize).all(|plane| {
-        let (Some(&offset), Some(&stride)) = (meta.offset().get(plane), meta.stride().get(plane)) else {
-            return false;
-        };
-        let rows = finfo.scale_height(plane as u8, info.height()) as usize;
-        let row_bytes = info.stride().get(plane).copied().unwrap_or(0).max(0) as usize;
-        let stride = stride.unsigned_abs() as usize;
-        rows == 0
-            || (stride >= row_bytes
-                && offset
-                    .checked_add(stride * (rows - 1))
-                    .and_then(|end| end.checked_add(row_bytes))
-                    .is_some_and(|end| end <= size))
+}
+
+/// The formats asked for, commonest first.
+const FORMATS: [VideoFormat; 8] = [
+    VideoFormat::BGRx,
+    VideoFormat::BGRA,
+    VideoFormat::RGBx,
+    VideoFormat::RGBA,
+    VideoFormat::xBGR,
+    VideoFormat::xRGB,
+    VideoFormat::BGR,
+    VideoFormat::RGB,
+];
+
+/// Bytes per pixel, and where red, green and blue are in them.
+fn layout(format: VideoFormat) -> Option<(usize, [usize; 3])> {
+    Some(match format {
+        VideoFormat::BGRx | VideoFormat::BGRA => (4, [2, 1, 0]),
+        VideoFormat::RGBx | VideoFormat::RGBA => (4, [0, 1, 2]),
+        VideoFormat::xBGR => (4, [3, 2, 1]),
+        VideoFormat::xRGB => (4, [1, 2, 3]),
+        VideoFormat::BGR => (3, [2, 1, 0]),
+        VideoFormat::RGB => (3, [0, 1, 2]),
+        _ => return None,
     })
 }
 
-#[cfg(target_os = "linux")]
-fn pipeline_error(pipeline: &gstreamer::Pipeline, fallback: &str, node_id: u32) -> String {
-    use gstreamer::prelude::*;
-
-    let mut details = Vec::new();
-    if let Some(bus) = pipeline.bus() {
-        while let Some(message) = bus.pop_filtered(&[gstreamer::MessageType::Error]) {
-            if let gstreamer::MessageView::Error(error) = message.view() {
-                let source = error.src().map(|s| s.path_string().to_string()).unwrap_or_default();
-                let debug = error.debug().map(|d| format!(" ({d})")).unwrap_or_default();
-                details.push(format!("{source}: {}{debug}", error.error()));
-            }
+fn to_rgba(frame: &Frame) -> Result<RgbaImage, String> {
+    let (size, [r, g, b]) = layout(frame.format).ok_or("the shared screen uses an unknown pixel format")?;
+    let mut out = vec![255u8; frame.width * frame.height * 4];
+    for (out, row) in out.chunks_exact_mut(frame.width * 4).zip(frame.data.chunks(frame.stride)) {
+        for (out, px) in out.chunks_exact_mut(4).zip(row.chunks_exact(size)) {
+            (out[0], out[1], out[2]) = (px[r], px[g], px[b]);
         }
     }
-    if details.is_empty() {
-        format!("{fallback} (PipeWire node {node_id})")
-    } else {
-        format!("{fallback} (PipeWire node {node_id}): {}", details.join("; "))
-    }
+    RgbaImage::from_raw(frame.width as u32, frame.height as u32, out).ok_or_else(|| "bad frame size".into())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+fn serialize(object: spa::pod::Object) -> Result<Vec<u8>, String> {
+    use spa::pod::{Value, serialize::PodSerializer};
+    PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .map(|(c, _)| c.into_inner())
+        .map_err(|e| format!("pod: {e:?}"))
+}
+
+/// What the stream's callbacks share.
+#[derive(Default)]
+struct Current {
+    info: spa::param::video::VideoInfoRaw,
+}
+
+fn run(fd: OwnedFd, slots: &Slots, quit: pw::channel::Receiver<()>) -> Result<(), String> {
+    use pw::keys::{MEDIA_CATEGORY, MEDIA_ROLE, MEDIA_TYPE};
+    use pw::stream::{StreamFlags, StreamRc, StreamState};
+    use spa::param::ParamType;
+    use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+    use spa::pod::{self, ChoiceValue, Pod, Property, PropertyFlags, Value};
+    use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Rectangle, SpaTypes};
+
+    pw::init();
+    let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
+    let context = pw::context::ContextRc::new(&main_loop, None).map_err(|e| e.to_string())?;
+    let core = context.connect_fd_rc(fd, None).map_err(|e| format!("couldn't connect to PipeWire: {e}"))?;
+
+    let mut format = pod::object!(
+        SpaTypes::ObjectParamFormat,
+        ParamType::EnumFormat,
+        pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+        pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+        pod::property!(
+            FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle { width: 1920, height: 1080 },
+            Rectangle { width: 1, height: 1 },
+            Rectangle { width: 16384, height: 16384 }
+        ),
+        // The fastest capture setting takes ten frames a second.
+        pod::property!(
+            FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction { num: 20, denom: 1 },
+            Fraction { num: 0, denom: 1 },
+            Fraction { num: 60, denom: 1 }
+        ),
+    );
+    format.properties.insert(2, Property {
+        key: FormatProperties::VideoFormat.as_raw(),
+        flags: PropertyFlags::empty(),
+        value: Value::Choice(ChoiceValue::Id(Choice(ChoiceFlags::empty(), ChoiceEnum::Enum {
+            default: spa::utils::Id(FORMATS[0].as_raw()),
+            alternatives: FORMATS.iter().map(|f| spa::utils::Id(f.as_raw())).collect(),
+        }))),
+    });
+    let format = serialize(format)?;
+    // Plain memory only: a GPU buffer couldn't be read here.
+    let memory = (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr);
+    let buffers = serialize(pod::Object {
+        type_: SpaTypes::ObjectParamBuffers.as_raw(),
+        id: ParamType::Buffers.as_raw(),
+        properties: vec![Property {
+            key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Flags {
+                default: memory,
+                flags: vec![memory],
+            }))),
+        }],
+    })?;
+
+    let mut open = Vec::new();
+    for (node, slot) in slots {
+        let properties = pw::properties::properties! {
+            *MEDIA_TYPE => "Video",
+            *MEDIA_CATEGORY => "Capture",
+            *MEDIA_ROLE => "Screen",
+        };
+        let stream = StreamRc::new(core.clone(), "LookoutEX", properties).map_err(|e| e.to_string())?;
+        let (on_state, on_frame, params) = (slot.clone(), slot.clone(), buffers.clone());
+        let listener = stream
+            .add_local_listener_with_user_data(Current::default())
+            .state_changed(move |_, _, _, new| {
+                if let StreamState::Error(e) = new {
+                    on_state.set(|s| s.error = Some(e));
+                }
+            })
+            .param_changed(move |stream, current, id, param| {
+                let Some(param) = param.filter(|_| id == ParamType::Format.as_raw()) else { return };
+                if current.info.parse(param).is_ok() {
+                    if let Some(pod) = Pod::from_bytes(&params) {
+                        let _ = stream.update_params(&mut [pod]);
+                    }
+                }
+            })
+            .process(move |stream, current| {
+                // Keep only the newest of what is waiting.
+                let mut newest = None;
+                while let Some(buffer) = stream.dequeue_buffer() {
+                    newest = Some(buffer);
+                }
+                let frame = newest.as_mut().and_then(|b| b.datas_mut().first_mut().and_then(|d| copy(d, &current.info)));
+                if let Some(frame) = frame {
+                    on_frame.set(|s| s.frame = Some(Arc::new(frame)));
+                }
+            })
+            .register()
+            .map_err(|e| e.to_string())?;
+        let mut params = [Pod::from_bytes(&format).ok_or("format pod")?];
+        stream
+            .connect(Direction::Input, Some(*node), StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params)
+            .map_err(|e| format!("couldn't open the shared screen: {e}"))?;
+        open.push((stream, listener));
+    }
+
+    let stop = main_loop.clone();
+    let _quit = quit.attach(main_loop.loop_(), move |()| stop.quit());
+    main_loop.run();
+    Ok(())
+}
+
+/// Copy a whole picture out of a buffer. Buffers without one (cursor moves,
+/// frames marked corrupt) are common and skipped.
+fn copy(data: &mut spa::buffer::Data, info: &spa::param::video::VideoInfoRaw) -> Option<Frame> {
+    let (width, height) = (info.size().width as usize, info.size().height as usize);
+    let (size, _) = layout(info.format())?;
+    let chunk = data.chunk();
+    if chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) || chunk.size() == 0 {
+        return None;
+    }
+    let (offset, stride) = (chunk.offset() as usize, chunk.stride());
+    let stride = if stride > 0 { stride as usize } else { width * size };
+    if width == 0 || height == 0 || stride < width * size {
+        return None;
+    }
+    let bytes = data.data()?.get(offset..)?.get(..stride * (height - 1) + width * size)?;
+    Some(Frame { width, height, stride, format: info.format(), data: bytes.to_vec() })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use gstreamer::prelude::*;
 
-
-    const W: u32 = 64;
-    const H: u32 = 8;
-
-    /// BGRx with a distinct value per pixel, `stride` bytes per row.
-    fn frame(stride: usize, seed: u8) -> Vec<u8> {
-        let mut data = vec![0u8; stride * H as usize];
-        for y in 0..H as usize {
-            for x in 0..W as usize {
-                let px = &mut data[y * stride + x * 4..][..4];
-                px.copy_from_slice(&[x as u8 ^ seed, y as u8 * 16, seed, 0xff]);
+    #[test]
+    fn padded_rows_of_any_format_become_rgba() {
+        for format in FORMATS {
+            let (size, [r, g, b]) = layout(format).unwrap();
+            let stride = 2 * size + 5;
+            let mut data = vec![7; stride + 2 * size];
+            for (y, x) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let at = y * stride + x * size;
+                (data[at + r], data[at + g], data[at + b]) = (10, 20, 30);
             }
+            let frame = Frame { width: 2, height: 2, stride, format, data };
+            assert!(to_rgba(&frame).unwrap().pixels().all(|p| p.0 == [10, 20, 30, 255]), "{format:?}");
         }
-        data
     }
 
-    fn with_meta(data: Vec<u8>, stride: usize) -> gstreamer::Buffer {
-        gstreamer::init().unwrap();
-        let mut buffer = gstreamer::Buffer::from_mut_slice(data);
-        gstreamer_video::VideoMeta::add_full(
-            buffer.get_mut().unwrap(),
-            gstreamer_video::VideoFrameFlags::empty(),
-            gstreamer_video::VideoFormat::Bgrx,
-            W,
-            H,
-            &[0],
-            &[stride as i32],
-        )
-        .unwrap();
-        buffer
-    }
-
-    /// What mutter's cursor-only update becomes in pipewiresrc 1.4: video
-    /// meta, no memory.
-    fn cursor_only() -> gstreamer::Buffer {
-        gstreamer::init().unwrap();
-        let mut buffer = gstreamer::Buffer::new();
-        gstreamer_video::VideoMeta::add_full(
-            buffer.get_mut().unwrap(),
-            gstreamer_video::VideoFrameFlags::empty(),
-            gstreamer_video::VideoFormat::Bgrx,
-            W,
-            H,
-            &[0],
-            &[(W * 4) as i32],
-        )
-        .unwrap();
-        buffer
-    }
-
-    /// Push `buffers` through the capture's conversion tail (guarded like
-    /// the pipewiresrc pad) and return what the appsink holds at the end.
-    fn capture(buffers: Vec<gstreamer::Buffer>, guarded: bool) -> Option<Vec<u8>> {
-        gstreamer::init().unwrap();
-        let pipeline = gstreamer::parse::launch(&format!(
-            "appsrc name=src format=time caps=video/x-raw,format=BGRx,width={W},height={H},framerate=0/1 ! {CONVERT_TO_SINK}"
-        ))
-        .unwrap()
-        .downcast::<gstreamer::Pipeline>()
-        .unwrap();
-        let src = pipeline.by_name("src").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
-        if guarded {
-            drop_frames_without_a_picture(&src.static_pad("src").unwrap());
+    /// Against a running PipeWire and a red test stream; prints how fast it is:
+    /// `gst-launch-1.0 videotestsrc pattern=red ! video/x-raw,width=1920,height=1080 ! pipewiresink`
+    /// and its node id in `LOOKOUTEX_PW_NODE`.
+    #[test]
+    #[ignore = "needs a stream to capture"]
+    fn reads_a_live_stream() {
+        let node: u32 = std::env::var("LOOKOUTEX_PW_NODE").unwrap().parse().unwrap();
+        let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join("pipewire-0");
+        let fd = std::os::unix::net::UnixStream::connect(socket).unwrap().into();
+        let remote = Remote::open(fd, &[node]);
+        let first = remote.slots[&node].grab().unwrap();
+        let started = Instant::now();
+        for _ in 0..50 {
+            remote.slots[&node].grab().unwrap();
         }
-        let sink = pipeline.by_name("sink").unwrap().downcast::<gstreamer_app::AppSink>().unwrap();
-        // EOS reaches the appsink's pad after every buffer before it, so
-        // the sink then holds whatever the last delivered buffer was. (The
-        // bus EOS waits for the held sample to be pulled.)
-        let (eos_tx, eos_rx) = std::sync::mpsc::channel();
-        sink.static_pad("sink").unwrap().add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-            if let Some(gstreamer::PadProbeData::Event(event)) = &info.data {
-                if event.type_() == gstreamer::EventType::Eos {
-                    let _ = eos_tx.send(());
-                }
-            }
-            gstreamer::PadProbeReturn::Ok
-        });
-        pipeline.set_state(gstreamer::State::Playing).unwrap();
-        let n = buffers.len();
-        for buffer in buffers {
-            src.push_buffer(buffer).unwrap();
-        }
-        src.end_of_stream().unwrap();
-        eos_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap_or_else(|_| panic!("{n} buffers never reached the sink"));
-        let sample = sink.try_pull_sample(gstreamer::ClockTime::ZERO);
-        pipeline.set_state(gstreamer::State::Null).unwrap();
-        sample.map(|s| s.buffer().unwrap().map_readable().unwrap().to_vec())
-    }
-
-    /// The RGBA the capture should produce for `frame(_, seed)`.
-    fn expected(seed: u8) -> Vec<u8> {
-        frame(W as usize * 4, seed)
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0], 0xff])
-            .collect()
-    }
-
-    #[test]
-    fn unguarded_cursor_only_buffer_replaces_the_frame_with_garbage() {
-        // The bug, reproduced: the empty buffer comes out of videoconvert
-        // as a full-size frame that was never written.
-        let out = capture(vec![with_meta(frame(W as usize * 4, 7), W as usize * 4), cursor_only()], false)
-            .expect("videoconvert passes the unwritten frame on");
-        assert_eq!(out.len(), (W * H * 4) as usize);
-        assert_ne!(out, expected(7));
-    }
-
-    #[test]
-    fn cursor_only_buffers_never_replace_the_frame() {
-        let out = capture(
-            vec![cursor_only(), with_meta(frame(W as usize * 4, 7), W as usize * 4), cursor_only(), cursor_only()],
-            true,
-        );
-        assert_eq!(out, Some(expected(7)));
-    }
-
-    #[test]
-    fn only_cursor_updates_is_no_frame_at_all() {
-        assert_eq!(capture(vec![cursor_only(), cursor_only()], true), None);
-    }
-
-    #[test]
-    fn short_and_corrupted_buffers_are_dropped() {
-        let stride = W as usize * 4;
-        gstreamer::init().unwrap();
-        let mut short = frame(stride, 9);
-        short.truncate(stride * (H as usize - 1));
-        let mut corrupted = with_meta(frame(stride, 9), stride);
-        corrupted.get_mut().unwrap().set_flags(gstreamer::BufferFlags::CORRUPTED);
-        let out = capture(
-            vec![with_meta(frame(stride, 3), stride), with_meta(short.clone(), stride), gstreamer::Buffer::from_mut_slice(short), corrupted],
-            true,
-        );
-        assert_eq!(out, Some(expected(3)));
-    }
-
-    #[test]
-    fn padded_rows_and_crop_meta_still_give_the_whole_frame() {
-        // Producers pad rows (mutter aligns its stride) and may attach a
-        // crop region; neither may change what comes out.
-        let stride = W as usize * 4 + 64;
-        let mut buffer = with_meta(frame(stride, 5), stride);
-        gstreamer_video::VideoCropMeta::add(buffer.get_mut().unwrap(), (16, 0, W, H));
-        assert_eq!(capture(vec![buffer], true), Some(expected(5)));
-    }
-
-    #[test]
-    fn capture_error_preserves_bus_details() {
-        gstreamer::init().unwrap();
-        let pipeline = gstreamer::Pipeline::new();
-        pipeline.post_message(
-            gstreamer::message::Error::builder(gstreamer::ResourceError::OpenRead, "Permission denied")
-                .src(&pipeline)
-                .debug("portal remote rejected the connection")
-                .build(),
-        ).unwrap();
-        let error = pipeline_error(&pipeline, "Failed to set playing", 42);
-        assert!(error.contains("PipeWire node 42"), "{error}");
-        assert!(error.contains("Permission denied"), "{error}");
-        assert!(error.contains("portal remote rejected the connection"), "{error}");
+        println!("{}x{}, {:?} a grab", first.width(), first.height(), started.elapsed() / 50);
+        assert!(first.pixels().all(|p| p.0[0] > 240 && p.0[1] < 15 && p.0[2] < 15), "{:?}", first.get_pixel(0, 0));
     }
 }
-

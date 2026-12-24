@@ -7,7 +7,7 @@ use serde::Serialize;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{
-    CGDataProvider, CGImage, CGRectMakeWithDictionaryRepresentation, CGWindowImageOption,
+    CGDataProvider, CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowImageOption,
     CGWindowListCopyWindowInfo, CGWindowListCreateImage, CGWindowListOption,
 };
 #[cfg(target_os = "macos")]
@@ -154,7 +154,7 @@ pub(crate) fn list_onscreen_window_rects() -> Vec<OnScreenWindowRect> {
     let mut rects = Vec::new();
     for w in windows {
         let app_name = window_app_name(&w);
-        if app_name.is_empty() || app_name == "Lookout" {
+        if app_name.is_empty() || app_name.to_lowercase().starts_with("lookoutex") {
             continue;
         }
         let title = w.title().unwrap_or_default();
@@ -390,6 +390,10 @@ fn window_is_capturable(window_id: u32, bounds: CGRect) -> bool {
 
 #[cfg(target_os = "macos")]
 fn list_macos_windows_any_space() -> Vec<WindowInfo> {
+    // Looking at a window's picture makes macOS ask for the permission; the app asks when it's needed.
+    if !CGPreflightScreenCaptureAccess() {
+        return Vec::new();
+    }
     let Some(entries) = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements,
         0,
@@ -433,7 +437,7 @@ fn list_macos_windows_any_space() -> Vec<WindowInfo> {
         if title.is_empty() && app_name.is_empty() {
             continue;
         }
-        if app_name == "Lookout" {
+        if app_name.to_lowercase().starts_with("lookoutex") {
             continue;
         }
         if !window_is_capturable(id as u32, bounds) {
@@ -512,7 +516,7 @@ pub fn list_capture_sources() -> Result<CaptureSourceList, String> {
             if title.is_empty() && app_name.is_empty() {
                 return None;
             }
-            if app_name == "Lookout" {
+            if app_name.to_lowercase().starts_with("lookoutex") {
                 return None;
             }
             Some(WindowInfo {

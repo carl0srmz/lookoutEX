@@ -10,12 +10,28 @@ serde = { version = "1", features = ["derive"] }
 xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 fast_image_resize = "6"
-tokio = { version = "1", features = ["full"] }
 base64 = "0.23"
 log = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
 ashpd = { version = "0.13", default-features = false, features = ["screencast", "async-io"] }
 futures-util = "0.3"
-gstreamer = "0.25"
-gstreamer-app = "0.25"
-gstreamer-video = "0.25"
-xcb = { version = "1.7", features = ["randr"] }
+pipewire = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSDictionary"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSWorkspace", "NSRunningApplication"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

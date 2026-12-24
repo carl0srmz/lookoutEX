@@ -625,6 +625,10 @@ impl WgpuContext {
                 wgpu::DeviceType::Cpu => 4,
             };
             let backend_priority: u8 = match info.backend {
+                // Lookout patch: of the software renderers, Mesa's OpenGL one draws where
+                // its Vulkan one leaves the window black (Ubuntu 22.04's, on X11).
+                wgpu::Backend::Gl if info.device_type == wgpu::DeviceType::Cpu => 0,
+                _ if info.device_type == wgpu::DeviceType::Cpu => 1,
                 wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
                 _ => 1,
             };

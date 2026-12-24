@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put a picture into the README's sample frame as the webcam, then commit it.
 
-usage: docs/set_webcam.py PICTURE.png     (needs ImageMagick)
+usage: docs/set_webcam.py PICTURE.png|.webp   (needs ImageMagick)
 
 Use a picture of yourself, or of someone who agreed to be shown.
 """

@@ -71,7 +71,7 @@ pub struct WindowsPlatform {
     invalidate_devices: Arc<AtomicBool>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
-    disable_direct_composition: bool,
+    disable_direct_composition: std::cell::Cell<bool>,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
@@ -278,7 +278,7 @@ impl WindowsPlatform {
             text_system,
             direct_write_text_system,
             suspend_resume_notification: RefCell::new(None),
-            disable_direct_composition,
+            disable_direct_composition: std::cell::Cell::new(disable_direct_composition),
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
@@ -311,7 +311,7 @@ impl WindowsPlatform {
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
-            disable_direct_composition: self.disable_direct_composition,
+            disable_direct_composition: self.disable_direct_composition.get(),
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
@@ -411,6 +411,14 @@ impl WindowsPlatform {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.handle_gpu_lost(&devices)?;
+        }
+        // LookoutEX patch: where there is none (Wine), do without instead of
+        // failing to open any window.
+        if !self.disable_direct_composition.get()
+            && let Err(e) = probe_direct_composition(&devices)
+        {
+            log::warn!("DirectComposition is unavailable: {e:#}");
+            self.disable_direct_composition.set(true);
         }
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();

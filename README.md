@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENCE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/platform-Linux-333" alt="Platform: Linux">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-333" alt="Platforms: Linux, Windows, macOS">
   <img src="https://img.shields.io/badge/built%20with-Rust-orange" alt="Built with Rust">
 </p>
 
@@ -43,20 +43,34 @@
 - 🎞️ **Adjustable smoothness.** Capture a frame every 2 s (60× speed) down to every 0.1 s (3×).
 - 💾 **Resume any time.** Pause, quit or shut down, then carry on with the same recording later.
 - 👀 **Live preview** of exactly what will be in the video. Drag on it to resize.
-- 🔒 **Local only.** Videos are plain MP4 files in `~/Videos/LookoutEX/`.
+- 🔒 **Local only.** Videos are plain MP4 files in your Videos folder.
 
 ## Installation
 
-LookoutEX is built from source. It is developed on Arch Linux with KDE Plasma; other distributions need the equivalent packages.
+Download the file for your computer from the [latest release](https://github.com/carl0srmz/lookoutEX/releases/latest). Nothing else needs installing.
 
-**1. Install the requirements** (Arch):
+| System | File |
+|---|---|
+| Windows 10 / 11 | `windows-x64.exe`, or `windows-arm64.exe` for ARM |
+| macOS 11 or newer | `macos-apple-silicon.zip` (M1 and later) or `macos-intel.zip` |
+| Linux | `linux-x64.AppImage` or `linux-arm64.AppImage` |
+
+**Windows:** open the file. The app isn't signed, so SmartScreen may warn you: choose **More info**, then **Run anyway**.
+
+**macOS:** unzip it and move LookoutEX to Applications. The app isn't notarized, so the first time macOS refuses to open it: go to **System Settings → Privacy & Security** and choose **Open Anyway**. Allow Screen Recording when asked, then open the app again.
+
+**Linux:** make it executable and open it:
 
 ```sh
-sudo pacman -S --needed rust git base-devel pipewire gstreamer gst-plugins-base \
-  gst-plugins-good gst-plugins-ugly gst-plugin-pipewire
+chmod +x LookoutEX-*.AppImage
+./LookoutEX-*.AppImage
 ```
 
-**2. Build and install:**
+It needs glibc 2.31 or newer (any big distribution since 2020). On Wayland, sharing a screen uses PipeWire and your desktop's portal, which GNOME, KDE and most others include.
+
+### Build it yourself (Linux)
+
+With Rust, a C++ compiler, Clang and the PipeWire, xkbcommon, XCB, Wayland and fontconfig headers installed:
 
 ```sh
 git clone https://github.com/carl0srmz/lookoutEX
@@ -64,15 +78,7 @@ cd lookoutEX
 ./install.sh
 ```
 
-This puts the program in `~/.local/bin/lookoutex` and adds **LookoutEX** to your app menu. The first build takes several minutes.
-
-**Uninstall:**
-
-```sh
-rm ~/.local/bin/lookoutex ~/.local/share/applications/lookoutex.desktop
-```
-
-Your videos and unfinished recordings are left in place.
+This puts the program in `~/.local/bin/lookoutex` and adds **LookoutEX** to your app menu. [`packaging/`](packaging) has the scripts that build every release file from one Linux machine.
 
 ## Usage
 
@@ -107,20 +113,17 @@ Each frame is written to disk as it is captured, so at most the last few seconds
 
 **Where are my files?**
 
-| What | Where |
-|---|---|
-| Finished videos | `~/Videos/LookoutEX/` |
-| Unfinished recordings | `~/.local/share/lookoutex/recordings/` |
-| Settings | `~/.config/lookoutex/state.json` |
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Finished videos | `~/Videos/LookoutEX` | `Videos\LookoutEX` | `~/Movies/LookoutEX` |
+| Unfinished recordings | `~/.local/share/lookoutex` | `%LOCALAPPDATA%\lookoutex` | `~/Library/Application Support/lookoutex` |
+| Settings | `~/.config/lookoutex` | `%APPDATA%\lookoutex` | `~/Library/Application Support/lookoutex` |
 
 **How do I delete an unfinished recording?**
-Delete its folder in `~/.local/share/lookoutex/recordings/`.
+Delete its folder in `recordings`, inside the unfinished recordings folder above.
 
 **Can it record sound?**
 No. LookoutEX makes silent timelapses.
-
-**Does it run on macOS or Windows?**
-No, Linux only.
 
 ## Development
 
@@ -133,7 +136,8 @@ RUST_LOG=debug cargo run -p lookoutex
 | Path | Contents |
 |---|---|
 | `app/` | The window, recorder, timer and saved recordings |
-| `core/` | Screen capture (PipeWire and X11) and the camera overlay |
+| `core/` | Screen capture on each system, and the camera overlay |
+| `packaging/` | Scripts that build the release files |
 | `vendor/` | Patched [GPUI](https://gpui.rs) crates |
 
 Bug reports and pull requests are welcome in [issues](https://github.com/carl0srmz/lookoutEX/issues).
@@ -141,6 +145,7 @@ Bug reports and pull requests are welcome in [issues](https://github.com/carl0sr
 ## Acknowledgements
 
 - Derived from [hackclub/lookout](https://github.com/hackclub/lookout). LookoutEX is not affiliated with its authors.
+- Video is encoded with Cisco's [OpenH264](https://github.com/cisco/openh264) ([BSD-2-Clause](docs/licenses/OpenH264.txt)).
 - The timer is [livesplit-core](https://github.com/LiveSplit/livesplit-core) (MIT / Apache-2.0).
 - The interface is built with [GPUI](https://gpui.rs).
 

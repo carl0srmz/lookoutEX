@@ -13,7 +13,7 @@
 edition = "2024"
 name = "gpui-pre-windows"
 version = "0.3.10"
-build = "build.rs"
+build = false
 publish = true
 autolib = false
 autobins = false
@@ -200,9 +200,6 @@ version = "0.62"
 version = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-registry]
-version = "0.6.0"
-
-[target.'cfg(target_os = "windows")'.build-dependencies.windows-registry]
 version = "0.6.0"
 
 [lints.clippy]

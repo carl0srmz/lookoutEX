@@ -111,7 +111,7 @@ impl SourcePicker {
             cameras: Vec::new(),
             casts: Vec::new(),
             casting: false,
-            is_wayland: std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty()),
+            is_wayland: cfg!(target_os = "linux") && std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty()),
             submit_label,
             preview: None,
             preview_task: None,
@@ -342,7 +342,7 @@ impl SourcePicker {
                     Some(id) => {
                         let (c, i) = (camera.clone(), id.clone());
                         let frame = rt.spawn(async move { c.grab(&i).await }).await.ok().and_then(Result::ok);
-                        frame.and_then(|f| image::load_from_memory(&f.jpeg).ok()).map(|i| i.into_rgba8())
+                        frame
                     }
                     None => None,
                 };
@@ -505,7 +505,11 @@ impl SourcePicker {
             }
             Menu::Kind => {
                 let screens: Box<dyn Fn(&mut Self, &mut Context<Self>)> = if !self.is_wayland {
-                    open(Menu::Screens)
+                    let open = open(Menu::Screens);
+                    Box::new(move |p, cx| match crate::platform::permissions::screen() {
+                        Ok(()) => open(p, cx),
+                        Err(e) => cx.emit(PickerEvent::CaptureError(e)),
+                    })
                 } else if self.casts.is_empty() && !store(cx).saved_casts.is_empty() {
                     open(Menu::Screens)
                 } else {

@@ -2,13 +2,18 @@
 //! camera overlay drawn onto them.
 
 pub mod capture;
+#[cfg(target_os = "linux")]
 mod crop;
+#[cfg(target_os = "linux")]
 mod pipewire;
 pub mod screencast;
 pub mod sources;
+#[cfg(target_os = "windows")]
+mod win_app_name;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 
 use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -18,13 +23,6 @@ pub enum CaptureSource {
     Monitor { id: u32 },
     Window { id: u32 },
     PipeWire { id: u32 },
-}
-
-/// One camera frame, as a JPEG.
-pub struct CameraFrame {
-    pub jpeg: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
 }
 
 #[derive(Serialize)]
@@ -37,36 +35,52 @@ pub struct CaptureResult {
 
 /// One per process, shared behind an [`Arc`]: the live screencast sessions.
 pub struct Core {
-    /// PipeWire node id -> the fd of the screencast session that owns it.
-    pub pipewire_fds: Mutex<HashMap<u32, std::os::fd::RawFd>>,
     /// Holding these is what lets us close them.
+    #[cfg(target_os = "linux")]
     pub screencast_sessions: Mutex<Vec<screencast::ScreencastSession>>,
+    #[cfg(target_os = "linux")]
     /// Told the node ids when the compositor stops a share under us.
     on_revoked: Box<dyn Fn(Vec<u32>) + Send + Sync>,
 }
 
 impl Core {
     pub fn new(on_revoked: impl Fn(Vec<u32>) + Send + Sync + 'static) -> Arc<Self> {
+        #[cfg(not(target_os = "linux"))]
+        drop(on_revoked);
         Arc::new(Self {
-            pipewire_fds: Mutex::default(),
+            #[cfg(target_os = "linux")]
             screencast_sessions: Mutex::default(),
+            #[cfg(target_os = "linux")]
             on_revoked: Box::new(on_revoked),
         })
     }
 
     /// The selected sources side by side, scaled to fit. Blocks.
     pub fn grab(&self, sources: &[CaptureSource], max_w: u32, max_h: u32) -> Result<DynamicImage, String> {
-        let fds = self.pipewire_fds.lock().map(|g| g.clone()).unwrap_or_default();
-        capture::take_stitched_screenshots_image_with_blacklist(
-            sources,
-            max_w,
-            max_h,
-            &fds,
-            &[],
-            capture::ResizeQuality::Recorded,
-        )
+        let streams = self.streams();
+        let grab = || {
+            capture::take_stitched_screenshots_image_with_blacklist(
+                sources,
+                max_w,
+                max_h,
+                &streams,
+                &[],
+                capture::ResizeQuality::Recorded,
+            )
+        };
+        // Our threads have no pool of their own, so what AppKit autoreleases would pile up.
+        #[cfg(target_os = "macos")]
+        return objc2::rc::autoreleasepool(|_| grab());
+        #[cfg(not(target_os = "macos"))]
+        grab()
     }
 }
+
+/// Live portal streams by node id. Only Linux has them.
+#[cfg(target_os = "linux")]
+use pipewire::Slots as Streams;
+#[cfg(not(target_os = "linux"))]
+type Streams = ();
 
 /// Draw the camera into the bottom-right corner, fitted within `size` (a
 /// fraction) of the frame's width and height.
@@ -87,6 +101,21 @@ pub fn overlay_camera(screen: &mut RgbaImage, camera: &RgbaImage, size: f32) {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    #[cfg(windows)]
+    pub fn rss_kb() -> u64 {
+        use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size_of_val(&counters) as u32) }.expect("memory info");
+        counters.WorkingSetSize as u64 / 1024
+    }
+
+    #[cfg(windows)]
+    pub fn gdi_object_count() -> u32 {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS};
+        unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+    }
+
+    #[cfg(not(windows))]
     pub fn rss_kb() -> u64 {
         let out = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p"])
