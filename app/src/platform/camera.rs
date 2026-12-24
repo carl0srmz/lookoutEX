@@ -107,7 +107,7 @@ mod imp {
             "autovideosrc".to_string()
         };
         let desc = format!(
-            "{src} ! videoconvert ! videoscale ! video/x-raw,width=[1,1920],height=[1,1080],pixel-aspect-ratio=1/1 ! \
+            "{src} ! videoconvert ! videoflip method=horizontal-flip ! videoscale ! video/x-raw,width=[1,1920],height=[1,1080],pixel-aspect-ratio=1/1 ! \
              jpegenc quality=85 ! appsink name=sink max-buffers=1 drop=true sync=false"
         );
         let pipeline = gst::parse::launch(&desc)
