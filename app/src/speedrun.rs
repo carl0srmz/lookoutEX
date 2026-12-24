@@ -30,11 +30,11 @@ impl SpeedrunTimer {
         Ok(Self { timer, layout, state: LayoutState::default(), renderer: Renderer::new() })
     }
 
-    /// Draw `elapsed` over the frame, a fifth of its width.
-    pub fn draw(&mut self, frame: &mut RgbaImage, elapsed: Duration) {
+    /// Draw `elapsed` over the frame, `size` of its width.
+    pub fn draw(&mut self, frame: &mut RgbaImage, elapsed: Duration, size: f32) {
         self.timer.set_game_time(TimeSpan::from_seconds(elapsed.as_secs_f64()));
         self.layout.update_state(&mut self.state, &self.timer.snapshot());
-        let width = (frame.width() / 5).max(100);
+        let width = ((frame.width() as f32 * size) as u32).clamp(100, frame.width().max(100));
         // LiveSplit scales text by height: this leaves room for "10:00:00.00".
         let height = width * 9 / 50;
         self.renderer.render(&self.state, [width, height]);
@@ -57,7 +57,7 @@ mod tests {
         let mut timer = SpeedrunTimer::new().unwrap();
         let mut at = |secs| {
             let mut frame = RgbaImage::from_pixel(1280, 720, image::Rgba([90, 90, 200, 255]));
-            timer.draw(&mut frame, Duration::from_secs_f64(secs));
+            timer.draw(&mut frame, Duration::from_secs_f64(secs), 0.2);
             frame
         };
         let (a, b) = (at(36_725.5), at(36_727.5));

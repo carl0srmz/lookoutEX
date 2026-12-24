@@ -8,7 +8,6 @@ mod assets;
 mod images;
 mod motion;
 mod platform;
-mod previews;
 mod recorder;
 mod screens;
 mod session;
@@ -76,7 +75,7 @@ impl Main {
         cx.subscribe(&picker, |this, _, ev: &PickerEvent, cx| {
             match ev {
                 PickerEvent::Submit(sources) => this.start(sources, cx),
-                PickerEvent::CaptureError { error, .. } => this.notice = Some(error.clone()),
+                PickerEvent::CaptureError(error) => this.notice = Some(error.clone()),
             }
             cx.notify();
         })
@@ -95,6 +94,9 @@ impl Main {
         if tab == Tab::New {
             // Restarts the camera preview.
             self.picker.update(cx, |p, cx| p.relist(cx));
+        } else {
+            // No camera light while looking at the lists.
+            self.picker.update(cx, |p, cx| p.suspend(cx));
         }
     }
 
@@ -127,7 +129,7 @@ impl Main {
             }),
             camera_size: app::store(cx).camera_size(),
             interval: Duration::from_millis(app::store(cx).capture_interval_ms()),
-            timer: !app::store(cx).hide_timer,
+            timer: app::store(cx).timer_size(),
         };
         let session = match &self.resuming {
             Some(dir) => Session::open(dir),
@@ -503,8 +505,6 @@ fn main() {
         ui::text::init_family(&families);
         cx.set_global(app::Store(store::Persisted::load()));
         cx.set_global(theme::Theme::dark());
-        previews::init(cx);
-        cx.set_global(screens::source_picker::RowStates::default());
         app::init(cx, rt.clone());
         ui::focus::install(cx);
         // Closing the window quits; dropping a live recording finishes its file.

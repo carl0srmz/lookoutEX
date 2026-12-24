@@ -25,7 +25,8 @@ pub struct Setup {
     pub camera: Option<String>,
     pub camera_size: f32,
     pub interval: Duration,
-    pub timer: bool,
+    /// The timer's size, if it is drawn.
+    pub timer: Option<f32>,
 }
 
 #[derive(Default)]
@@ -98,7 +99,7 @@ fn record(
         }
     }
     let mut writer: Option<Writer> = None;
-    let mut timer = if setup.timer { Some(SpeedrunTimer::new()?) } else { None };
+    let mut timer = if setup.timer.is_some() { Some(SpeedrunTimer::new()?) } else { None };
     let mut elapsed = session.elapsed();
     let mut last = Instant::now();
     let mut due = last;
@@ -116,8 +117,8 @@ fn record(
         due = now + setup.interval;
         match grab(core, camera, rt, setup) {
             Ok((mut frame, problem)) => {
-                if let Some(timer) = &mut timer {
-                    timer.draw(&mut frame, elapsed);
+                if let (Some(timer), Some(size)) = (&mut timer, setup.timer) {
+                    timer.draw(&mut frame, elapsed, size);
                 }
                 if writer.is_none() {
                     let (w, h) = session.state.size.unwrap_or((frame.width(), frame.height()));
@@ -327,7 +328,7 @@ mod tests {
         let core = Core::new(|_| {});
         // Record, leave, resume, finish.
         for part in 1..=2 {
-            let setup = Setup { sources: vec![], camera: Some(id.clone()), camera_size: 0.25, interval: Duration::from_millis(500), timer: true };
+            let setup = Setup { sources: vec![], camera: Some(id.clone()), camera_size: 0.25, interval: Duration::from_millis(500), timer: Some(0.2) };
             let recording = Recording::start(core.clone(), camera.clone(), rt.handle().clone(), setup, session);
             std::thread::sleep(Duration::from_secs(4));
             recording.stop();
