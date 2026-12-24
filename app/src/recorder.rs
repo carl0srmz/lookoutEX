@@ -1,7 +1,7 @@
-//! Records a timelapse to a local MP4: one frame every [`Setup::interval`],
+//! Appends a timelapse to a [`Session`]: one frame every [`Setup::interval`],
 //! played back at [`FPS`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -15,6 +15,7 @@ use lookoutex_core::{CaptureSource, Core, overlay_camera};
 use parking_lot::Mutex;
 
 use crate::platform::camera::Camera;
+use crate::session::Session;
 use crate::speedrun::SpeedrunTimer;
 
 pub const FPS: u64 = 30;
@@ -36,8 +37,8 @@ pub struct Status {
     pub error: Option<String>,
     /// The newest frame, until the UI takes it.
     pub preview: Option<RgbaImage>,
-    /// Set once, when the file is closed.
-    pub done: Option<Result<PathBuf, String>>,
+    /// Set once, when capturing has ended and the session is on disk.
+    pub done: Option<(Session, Result<(), String>)>,
 }
 
 pub struct Recording {
@@ -48,15 +49,19 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn start(core: Arc<Core>, camera: Arc<Camera>, rt: tokio::runtime::Handle, setup: Setup, path: PathBuf) -> Self {
-        let status = Arc::new(Mutex::new(Status::default()));
+    pub fn start(core: Arc<Core>, camera: Arc<Camera>, rt: tokio::runtime::Handle, setup: Setup, mut session: Session) -> Self {
+        let status = Arc::new(Mutex::new(Status {
+            frames: session.state.frames,
+            elapsed: session.elapsed(),
+            ..Status::default()
+        }));
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, p, q) = (status.clone(), paused.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
-            let result = record(&core, &camera, &rt, &setup, &path, &s, &p, &q);
+            let result = record(&core, &camera, &rt, &setup, &mut session, &s, &p, &q);
             camera.stop();
-            s.lock().done = Some(result.map(|()| path));
+            s.lock().done = Some((session, result));
         });
         Self { status, paused, stop, thread: Some(thread) }
     }
@@ -67,7 +72,7 @@ impl Recording {
 }
 
 impl Drop for Recording {
-    /// Closing the window or quitting still finishes the file.
+    /// Closing the window or quitting keeps the recording for later.
     fn drop(&mut self) {
         self.stop();
         if let Some(t) = self.thread.take() {
@@ -82,7 +87,7 @@ fn record(
     camera: &Camera,
     rt: &tokio::runtime::Handle,
     setup: &Setup,
-    path: &Path,
+    session: &mut Session,
     status: &Mutex<Status>,
     paused: &AtomicBool,
     stop: &AtomicBool,
@@ -94,7 +99,7 @@ fn record(
     }
     let mut writer: Option<Writer> = None;
     let mut timer = if setup.timer { Some(SpeedrunTimer::new()?) } else { None };
-    let mut elapsed = Duration::ZERO;
+    let mut elapsed = session.elapsed();
     let mut last = Instant::now();
     let mut due = last;
     while !stop.load(Ordering::Relaxed) {
@@ -115,22 +120,32 @@ fn record(
                     timer.draw(&mut frame, elapsed);
                 }
                 if writer.is_none() {
-                    writer = Some(Writer::new(path, frame.width(), frame.height())?);
+                    let (w, h) = session.state.size.unwrap_or((frame.width(), frame.height()));
+                    session.state.size = Some((w, h));
+                    writer = Some(Writer::new(&session.video(), w, h)?);
                 }
                 let w = writer.as_mut().expect("just made");
                 w.push(&frame)?;
+                session.state.frames += 1;
+                session.state.elapsed_ms = elapsed.as_millis() as u64;
+                session.save()?;
                 let slow = (now.elapsed() > setup.interval * 3 / 2)
                     .then(|| format!("This computer can only capture every {:.1}s.", now.elapsed().as_secs_f32()));
                 let mut s = status.lock();
-                s.frames = w.frames;
+                s.frames = session.state.frames;
                 s.error = problem.or(slow);
                 s.preview = Some(frame);
             }
             Err(e) => status.lock().error = Some(e),
         }
     }
+    // Keeps the timer right when resumed.
+    session.state.elapsed_ms = elapsed.as_millis() as u64;
     match writer {
-        Some(w) => w.finish(),
+        Some(w) => {
+            w.finish()?;
+            session.save()
+        }
         None => Err(status.lock().error.clone().unwrap_or_else(|| "Stopped before the first frame.".into())),
     }
 }
@@ -173,14 +188,14 @@ struct Writer {
 impl Writer {
     fn new(path: &Path, width: u32, height: u32) -> Result<Self, String> {
         gst::init().map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(path.parent().ok_or("no folder")?).map_err(|e| e.to_string())?;
         // H.264 wants even dimensions.
         let (width, height) = (width.max(2) & !1, height.max(2) & !1);
-        // Fragmented, so a crash loses seconds of work rather than the file.
+        // A raw stream appended to, unbuffered: whatever was captured stays.
         let pipeline = gst::parse::launch(
             "appsrc name=src format=time block=true ! videoconvert ! video/x-raw,format=I420 ! \
              x264enc tune=zerolatency speed-preset=veryfast key-int-max=30 ! \
-             mp4mux fragment-duration=1000 ! filesink name=out",
+             video/x-h264,stream-format=byte-stream,alignment=au ! \
+             filesink name=out append=true buffer-mode=unbuffered",
         )
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
@@ -227,14 +242,19 @@ impl Writer {
 
     fn finish(self) -> Result<(), String> {
         self.src.end_of_stream().map_err(|e| e.to_string())?;
-        let bus = self.pipeline.bus().ok_or("no bus")?;
-        match bus.timed_pop_filtered(gst::ClockTime::from_seconds(30), &[gst::MessageType::Eos, gst::MessageType::Error]) {
-            Some(m) => match m.view() {
-                gst::MessageView::Error(e) => Err(format!("Couldn't save the video: {}", e.error())),
-                _ => Ok(()),
-            },
-            None => Err("Timed out saving the video.".into()),
-        }
+        run_to_end(&self.pipeline)
+    }
+}
+
+pub fn run_to_end(pipeline: &gst::Pipeline) -> Result<(), String> {
+    let bus = pipeline.bus().ok_or("no bus")?;
+    // Long recordings take a while to wrap up.
+    match bus.timed_pop_filtered(gst::ClockTime::from_seconds(600), &[gst::MessageType::Eos, gst::MessageType::Error]) {
+        Some(m) => match m.view() {
+            gst::MessageView::Error(e) => Err(format!("Couldn't save the video: {}", e.error())),
+            _ => Ok(()),
+        },
+        None => Err("Timed out saving the video.".into()),
     }
 }
 
@@ -248,6 +268,53 @@ impl Drop for Writer {
 mod tests {
     use super::*;
 
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("lookoutex {name} {}", std::process::id()))
+    }
+
+    fn probe(path: &Path) -> String {
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames:format=duration", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().replace('\n', " ")
+    }
+
+    #[test]
+    fn a_recording_survives_being_cut_off_and_resumed() {
+        let root = temp("resume");
+        let red = |w, h| RgbaImage::from_pixel(w, h, image::Rgba([200, 40, 40, 255]));
+        let mut session = Session::create(&root, "one").unwrap();
+        assert!(Session::open(&session.dir).is_err(), "a second copy is locked out");
+        // Three frames, then gone without a clean finish.
+        let mut w = Writer::new(&session.video(), 321, 241).unwrap();
+        for _ in 0..3 {
+            w.push(&red(321, 241)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        drop(w);
+        session.state.frames = 3;
+        session.state.size = Some((321, 241));
+        session.save().unwrap();
+        let dir = session.dir.clone();
+        drop(session);
+
+        assert_eq!(crate::session::unfinished(&root).len(), 1);
+        let session = Session::open(&dir).unwrap();
+        let mut w = Writer::new(&session.video(), 321, 241).unwrap();
+        for _ in 0..3 {
+            w.push(&red(640, 360)).unwrap();
+        }
+        w.finish().unwrap();
+
+        let out = session.finalize(&root.join("videos")).unwrap();
+        assert_eq!(probe(&out), "320,240,6 0.200000");
+        assert!(!dir.exists());
+        assert_eq!(crate::session::finalized(&root.join("videos")), [out]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Needs a real webcam: `cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -255,36 +322,28 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let camera = Arc::new(Camera::new());
         let id = crate::platform::camera::list_devices().first().expect("a webcam").id.clone();
-        let path = std::env::temp_dir().join(format!("lookoutex-cam-{}.mp4", std::process::id()));
-        let setup = Setup { sources: vec![], camera: Some(id), camera_size: 0.25, interval: Duration::from_millis(500), timer: true };
-        let recording = Recording::start(Core::new(|_| {}), camera, rt.handle().clone(), setup, path.clone());
-        std::thread::sleep(Duration::from_secs(5));
-        recording.stop();
-        let done = loop {
-            if let Some(done) = recording.status.lock().done.take() {
-                break done;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        assert_eq!(done, Ok(path.clone()));
-        assert!(recording.status.lock().frames >= 6);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn writes_a_playable_mp4_even_when_the_source_changes_size() {
-        let path = std::env::temp_dir().join(format!("lookoutex test {}.mp4", std::process::id()));
-        let mut w = Writer::new(&path, 321, 241).unwrap();
-        for (width, height) in [(321, 241), (321, 241), (640, 360)] {
-            w.push(&RgbaImage::from_pixel(width, height, image::Rgba([200, 40, 40, 255]))).unwrap();
+        let root = temp("cam");
+        let mut session = Session::create(&root, "cam").unwrap();
+        let core = Core::new(|_| {});
+        // Record, leave, resume, finish.
+        for part in 1..=2 {
+            let setup = Setup { sources: vec![], camera: Some(id.clone()), camera_size: 0.25, interval: Duration::from_millis(500), timer: true };
+            let recording = Recording::start(core.clone(), camera.clone(), rt.handle().clone(), setup, session);
+            std::thread::sleep(Duration::from_secs(4));
+            recording.stop();
+            let (kept, result) = loop {
+                if let Some(done) = recording.status.lock().done.take() {
+                    break done;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert_eq!(result, Ok(()));
+            assert!(kept.state.frames >= 5 * part, "{}", kept.state.frames);
+            session = kept;
         }
-        w.finish().unwrap();
-        let out = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "320,240,3");
-        std::fs::remove_file(path).unwrap();
+        let frames = session.state.frames;
+        let out = session.finalize(&root.join("videos")).unwrap();
+        assert!(probe(&out).contains(&format!(",{frames} ")), "{}", probe(&out));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

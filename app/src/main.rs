@@ -11,6 +11,7 @@ mod platform;
 mod previews;
 mod recorder;
 mod screens;
+mod session;
 mod speedrun;
 mod store;
 mod theme;
@@ -22,30 +23,51 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use gpui_kit::gpui::prelude::FluentBuilder;
 use gpui_kit::gpui::{
+    AnyElement, ElementId, InteractiveElement, StatefulInteractiveElement, SharedString,
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, RenderImage, Styled,
     TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 
 use crate::screens::source_picker::{PickerEvent, Sel, SourcePicker};
+use crate::session::{Session, State};
 use crate::ui::button::{BtnSize, Button, Variant};
+use crate::theme::{Theme, eid};
 use crate::ui::text::TextExt;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    New,
+    Current,
+    Finalized,
+}
+
 enum Screen {
-    Picking,
+    Home(Tab),
     Recording {
         recording: recorder::Recording,
         preview: Option<(Arc<RenderImage>, f32)>,
-        path: PathBuf,
+        /// Finish was pressed, as opposed to saving for later.
+        finish: bool,
     },
-    Saved(Result<PathBuf, String>),
+    Finishing,
 }
 
 struct Main {
     picker: Entity<SourcePicker>,
     screen: Screen,
     notice: Option<String>,
+    /// The unfinished recording the picker will add to.
+    resuming: Option<PathBuf>,
+    /// The "unfinished recording" popup shown at launch.
+    popup: Option<(PathBuf, State)>,
+    current: Vec<(PathBuf, State)>,
+    finalized: Vec<PathBuf>,
+}
+
+fn clock(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 impl Main {
@@ -59,7 +81,41 @@ impl Main {
             cx.notify();
         })
         .detach();
-        Self { picker, screen: Screen::Picking, notice: None }
+        let current = session::unfinished(&session::root());
+        let popup = current.first().cloned();
+        let finalized = session::finalized(&session::videos());
+        Self { picker, screen: Screen::Home(Tab::New), notice: None, resuming: None, popup, current, finalized }
+    }
+
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.current = session::unfinished(&session::root());
+        self.finalized = session::finalized(&session::videos());
+        self.screen = Screen::Home(tab);
+        self.set_resuming(None, cx);
+        if tab == Tab::New {
+            // Restarts the camera preview.
+            self.picker.update(cx, |p, cx| p.relist(cx));
+        }
+    }
+
+    fn set_resuming(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let label = if dir.is_some() { "Resume Recording" } else { "Start Recording" };
+        self.picker.update(cx, |p, cx| {
+            p.submit_label = label.into();
+            cx.notify();
+        });
+        self.resuming = dir;
+    }
+
+    /// Sources don't survive a restart, so resuming goes through the picker.
+    fn resume(&mut self, dir: PathBuf, camera: Option<String>, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.notice = None;
+        self.show(Tab::New, cx);
+        self.set_resuming(Some(dir), cx);
+        if let Some(camera) = camera {
+            self.picker.update(cx, |p, cx| p.use_camera(camera, cx));
+        }
     }
 
     fn start(&mut self, selected: &[Sel], cx: &mut Context<Self>) {
@@ -73,15 +129,23 @@ impl Main {
             interval: Duration::from_millis(app::store(cx).capture_interval_ms()),
             timer: !app::store(cx).hide_timer,
         };
-        let path = dirs::video_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_default()
-            .join("LookoutEX")
-            .join(chrono::Local::now().format("%Y-%m-%d_%H-%M-%S.mp4").to_string());
+        let session = match &self.resuming {
+            Some(dir) => Session::open(dir),
+            None => Session::create(&session::root(), &chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()),
+        };
+        let mut session = match session {
+            Ok(session) => session,
+            Err(e) => {
+                self.notice = Some(e);
+                return;
+            }
+        };
+        session.state.camera = setup.camera.clone();
         let state = app::state(cx);
-        let recording = recorder::Recording::start(state.core.clone(), state.camera.clone(), state.rt.clone(), setup, path.clone());
+        let recording = recorder::Recording::start(state.core.clone(), state.camera.clone(), state.rt.clone(), setup, session);
         self.notice = None;
-        self.screen = Screen::Recording { recording, preview: None, path };
+        self.set_resuming(None, cx);
+        self.screen = Screen::Recording { recording, preview: None, finish: false };
 
         // Follow the recording thread until it closes the file.
         cx.spawn(async move |this, cx| {
@@ -98,7 +162,7 @@ impl Main {
 
     /// Returns whether there is still a recording to follow.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let Screen::Recording { recording, preview, .. } = &mut self.screen else { return false };
+        let Screen::Recording { recording, preview, finish } = &mut self.screen else { return false };
         let (frame, done) = {
             let mut s = recording.status.lock();
             (s.preview.take(), s.done.take())
@@ -110,16 +174,185 @@ impl Main {
             }
         }
         cx.notify();
-        let Some(result) = done else { return true };
-        self.screen = Screen::Saved(result);
+        let Some((session, result)) = done else { return true };
+        let finish = *finish;
         // Stop sharing the screen; the picker offers the same shares again.
         app::state(cx).core.release_screencast();
         self.picker.update(cx, |p, cx| p.forget_casts(cx));
+        match result {
+            Ok(()) if finish => self.finalize(session, cx),
+            result => {
+                self.notice = result.err();
+                session.discard_if_empty();
+                self.show(Tab::Current, cx);
+            }
+        }
         false
+    }
+
+    fn finalize(&mut self, session: Session, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.notice = None;
+        self.screen = Screen::Finishing;
+        let work = cx.background_spawn(async move { session.finalize(&session::videos()) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => this.show(Tab::Finalized, cx),
+                    Err(e) => {
+                        this.notice = Some(e);
+                        this.show(Tab::Current, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn tabs(&self, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let entry = |id: &'static str, label: String, to: Tab, cx: &mut Context<Self>| {
+            Button::new(id, label)
+                .variant(if tab == to { Variant::Primary } else { Variant::Ghost })
+                .size(BtnSize::Sm)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.notice = None;
+                    this.show(to, cx);
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .justify_center()
+            .gap(px(6.0))
+            .pt(px(12.0))
+            .child(entry("tab-new", "New recording".into(), Tab::New, cx))
+            .child(entry("tab-current", format!("Current recordings ({})", self.current.len()), Tab::Current, cx))
+            .child(entry("tab-finalized", "Finalized recordings".into(), Tab::Finalized, cx))
+    }
+
+    fn list(&self, tab: Tab, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let row = |title: String, detail: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(t.bg_surface)
+                .child(
+                    div()
+                        .flex_1()
+                        .child(div().ts(13.0).w600().child(title))
+                        .child(div().ts(11.0).text_color(t.text_tertiary).child(detail)),
+                )
+        };
+        let rows: Vec<AnyElement> = match tab {
+            Tab::Current => self
+                .current
+                .iter()
+                .map(|(dir, state)| {
+                    let key = session::name(dir);
+                    let (dir, again, camera) = (dir.clone(), dir.clone(), state.camera.clone());
+                    row(key.clone(), format!("{} recorded · not finished", clock(state.elapsed_ms)))
+                        .child(button(eid("resume", &key), "Resume", move |this, cx| this.resume(dir.clone(), camera.clone(), cx), cx))
+                        .child(button(
+                            eid("finish", &key),
+                            "Finish",
+                            move |this, cx| match Session::open(&again) {
+                                Ok(session) => this.finalize(session, cx),
+                                Err(e) => this.notice = Some(e),
+                            },
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+                .collect(),
+            _ => self
+                .finalized
+                .iter()
+                .map(|path| {
+                    let key = session::name(path);
+                    let size = path.metadata().map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
+                    let (file, folder) = (path.clone(), session::videos());
+                    row(key.clone(), format!("{size:.1} MB"))
+                        .child(button(eid("play", &key), "Play", move |_, _| open(&file), cx))
+                        .child(button(eid("folder", &key), "Folder", move |_, _| open(&folder), cx))
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        let empty = rows.is_empty().then(|| div().ts(13.0).text_color(t.text_tertiary).text_center().child("Nothing here yet."));
+        div()
+            .id("recordings")
+            .size_full()
+            .overflow_y_scroll()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(rows)
+            .children(empty)
+            .into_any_element()
+    }
+
+    fn popup(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (dir, state) = self.popup.clone()?;
+        let (name, more) = (session::name(&dir), self.current.len().saturating_sub(1));
+        let camera = state.camera.clone();
+        Some(
+            div()
+                .id("popup")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(theme::black(0.7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .rounded(px(12.0))
+                        .bg(t.bg_surface)
+                        .child(div().ts(16.0).w600().child("You have an unfinished recording"))
+                        .child(div().ts(12.0).text_color(t.text_secondary).child(format!("{name} · {} recorded", clock(state.elapsed_ms))))
+                        .children((more > 0).then(|| div().ts(12.0).text_color(t.text_tertiary).child(format!("and {more} more"))))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(button("popup-resume", "Resume", move |this, cx| this.resume(dir.clone(), camera.clone(), cx), cx))
+                                .child(button(
+                                    "popup-all",
+                                    "Show all",
+                                    |this, cx| {
+                                        this.popup = None;
+                                        this.show(Tab::Current, cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(button("popup-later", "Later", |this, _| this.popup = None, cx)),
+                        ),
+                ),
+        )
     }
 }
 
-fn button(id: &'static str, label: &'static str, f: impl Fn(&mut Main, &mut Context<Main>) + 'static, cx: &mut Context<Main>) -> Button {
+fn open(path: &std::path::Path) {
+    if let Err(e) = open::that_detached(path) {
+        log::warn!("couldn't open {}: {e}", path.display());
+    }
+}
+
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, f: impl Fn(&mut Main, &mut Context<Main>) + 'static, cx: &mut Context<Main>) -> Button {
     Button::new(id, label)
         .variant(Variant::Secondary)
         .size(BtnSize::Md)
@@ -163,14 +396,35 @@ fn settings(cx: &mut Context<Main>) -> impl IntoElement + use<> {
 impl Render for Main {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
-        let root = div().size_full().bg(t.bg_body).text_color(t.text_primary).flex().flex_col();
+        let root = div().relative().size_full().bg(t.bg_body).text_color(t.text_primary).flex().flex_col();
         let column = || div().size_full().max_w(px(480.0)).mx_auto().p(px(16.0)).flex().flex_col().gap(px(12.0)).items_center();
+        let notice = self.notice.clone().map(|n| div().p(px(12.0)).ts(12.0).text_color(t.text_error).child(n));
         match &self.screen {
-            Screen::Picking => root
-                .children(self.notice.clone().map(|n| div().p(px(12.0)).ts(12.0).text_color(t.text_error).child(n)))
-                .child(settings(cx))
-                .child(div().flex_1().min_h(px(0.0)).child(self.picker.clone())),
-            Screen::Recording { recording, preview, path } => {
+            Screen::Home(tab) => {
+                let tab = *tab;
+                let root = root.child(self.tabs(tab, cx)).children(notice);
+                let root = if tab == Tab::New {
+                    let banner = self.resuming.as_ref().map(|dir| {
+                        div()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pt(px(8.0))
+                            .ts(12.0)
+                            .child(format!("Resuming {}: pick what to capture", session::name(dir)))
+                            .child(button("cancel-resume", "Cancel", |this, cx| this.show(Tab::Current, cx), cx))
+                    });
+                    root.children(banner)
+                        .child(settings(cx))
+                        .child(div().flex_1().min_h(px(0.0)).child(self.picker.clone()))
+                } else {
+                    root.child(div().flex_1().min_h(px(0.0)).child(self.list(tab, &t, cx)))
+                };
+                root.children(self.popup(&t, cx))
+            }
+            Screen::Finishing => root.child(column().justify_center().child(div().ts(14.0).child("Finishing the video..."))),
+            Screen::Recording { recording, preview, .. } => {
                 let paused = recording.paused.load(Ordering::Relaxed);
                 let (frames, recorded, error) = {
                     let s = recording.status.lock();
@@ -193,7 +447,7 @@ impl Render for Main {
                         .children(preview)
                         .child(div().ts(16.0).w600().child(title))
                         .child(div().ts(32.0).w600().child(format!("{:02}:{:02}:{:02}", recorded / 3600, recorded / 60 % 60, recorded % 60)))
-                        .child(div().ts(12.0).text_color(t.text_secondary).child(format!("{frames} frames · saving to {}", path.display())))
+                        .child(div().ts(12.0).text_color(t.text_secondary).child(format!("{frames} frames captured")))
                         .children(error.map(|e| div().ts(12.0).text_color(t.text_error).child(e)))
                         .child(
                             div()
@@ -210,49 +464,26 @@ impl Render for Main {
                                     cx,
                                 ))
                                 .child(button(
-                                    "stop",
-                                    "Stop and save",
+                                    "later",
+                                    "Save for later",
                                     |this, _| {
                                         if let Screen::Recording { recording, .. } = &this.screen {
                                             recording.stop();
                                         }
                                     },
                                     cx,
+                                ))
+                                .child(button(
+                                    "finish",
+                                    "Finish",
+                                    |this, _| {
+                                        if let Screen::Recording { recording, finish, .. } = &mut this.screen {
+                                            *finish = true;
+                                            recording.stop();
+                                        }
+                                    },
+                                    cx,
                                 )),
-                        ),
-                )
-            }
-            Screen::Saved(result) => {
-                let (title, detail, folder) = match result {
-                    Ok(path) => ("Saved", path.display().to_string(), path.parent().map(PathBuf::from)),
-                    Err(e) => ("Nothing was saved", e.clone(), None),
-                };
-                root.child(
-                    column()
-                        .justify_center()
-                        .child(div().ts(16.0).w600().child(title))
-                        .child(div().ts(12.0).text_color(t.text_secondary).child(detail))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.0))
-                                .when_some(folder, |d, folder| {
-                                    d.child(button(
-                                        "open",
-                                        "Open folder",
-                                        move |_, _| {
-                                            if let Err(e) = open::that_detached(&folder) {
-                                                log::warn!("couldn't open {}: {e}", folder.display());
-                                            }
-                                        },
-                                        cx,
-                                    ))
-                                })
-                                .child(button("again", "New recording", |this, cx| {
-                                    this.screen = Screen::Picking;
-                                    // Restarts the camera preview.
-                                    this.picker.update(cx, |p, cx| p.relist(cx));
-                                }, cx)),
                         ),
                 )
             }

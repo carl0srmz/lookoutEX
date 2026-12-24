@@ -309,6 +309,14 @@ impl SourcePicker {
         .detach();
     }
 
+    /// Select this camera beside whatever else is picked (resuming).
+    pub fn use_camera(&mut self, id: String, cx: &mut Context<Self>) {
+        let mut next: Vec<Sel> = self.selected.iter().filter(|s| s.capture().is_some()).cloned().collect();
+        next.push(Sel::Camera(id));
+        self.set_selected(next);
+        cx.notify();
+    }
+
     /// Re-list screens and windows without the loading state, keeping the
     /// selection. The list is otherwise read once when the picker is made,
     /// so an app opened after that (KiCad, say) never showed up. Runs when
