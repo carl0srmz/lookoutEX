@@ -11,6 +11,7 @@ mod platform;
 mod previews;
 mod recorder;
 mod screens;
+mod speedrun;
 mod store;
 mod theme;
 mod ui;
@@ -69,6 +70,8 @@ impl Main {
                 _ => None,
             }),
             camera_size: app::store(cx).camera_size(),
+            interval: Duration::from_millis(app::store(cx).capture_interval_ms()),
+            timer: !app::store(cx).hide_timer,
         };
         let path = dirs::video_dir()
             .or_else(dirs::home_dir)
@@ -126,6 +129,37 @@ fn button(id: &'static str, label: &'static str, f: impl Fn(&mut Main, &mut Cont
         }))
 }
 
+/// The recording options above the picker.
+fn settings(cx: &mut Context<Main>) -> impl IntoElement + use<> {
+    let store = app::store(cx);
+    let (ms, timer) = (store.capture_interval_ms(), !store.hide_timer);
+    let rate = format!("Capture every {}s ({}× speed)", ms as f32 / 1000.0, recorder::FPS * ms / 1000);
+    div()
+        .flex()
+        .justify_center()
+        .gap(px(8.0))
+        .pt(px(12.0))
+        .child(
+            Button::new("interval", rate).variant(Variant::Secondary).size(BtnSize::Sm).on_click(cx.listener(|_, _, _, cx| {
+                let now = app::store(cx).capture_interval_ms();
+                let i = store::INTERVALS_MS.iter().position(|ms| *ms == now).unwrap_or(0);
+                app::store_mut(cx).capture_interval_ms = Some(store::INTERVALS_MS[(i + 1) % store::INTERVALS_MS.len()]);
+                app::store(cx).save();
+                cx.notify();
+            })),
+        )
+        .child(
+            Button::new("timer", if timer { "Speedrun timer: on" } else { "Speedrun timer: off" })
+                .variant(Variant::Secondary)
+                .size(BtnSize::Sm)
+                .on_click(cx.listener(|_, _, _, cx| {
+                    app::store_mut(cx).hide_timer ^= true;
+                    app::store(cx).save();
+                    cx.notify();
+                })),
+        )
+}
+
 impl Render for Main {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
@@ -134,14 +168,14 @@ impl Render for Main {
         match &self.screen {
             Screen::Picking => root
                 .children(self.notice.clone().map(|n| div().p(px(12.0)).ts(12.0).text_color(t.text_error).child(n)))
+                .child(settings(cx))
                 .child(div().flex_1().min_h(px(0.0)).child(self.picker.clone())),
             Screen::Recording { recording, preview, path } => {
                 let paused = recording.paused.load(Ordering::Relaxed);
-                let (frames, error) = {
+                let (frames, recorded, error) = {
                     let s = recording.status.lock();
-                    (s.frames, s.error.clone())
+                    (s.frames, s.elapsed.as_secs(), s.error.clone())
                 };
-                let recorded = frames * recorder::INTERVAL.as_secs();
                 let title = if paused { "Paused" } else { "Recording" };
                 let preview = preview.clone().map(|(img, aspect)| {
                     let mut b = div().relative().w_full().rounded(px(10.0)).overflow_hidden().bg(t.bg_sunken);

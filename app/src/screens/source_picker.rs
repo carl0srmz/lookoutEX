@@ -1042,10 +1042,11 @@ impl SourcePicker {
                 return;
             }
             let mut screen: Option<(Vec<CaptureSource>, std::time::Instant, image::RgbaImage)> = None;
+            let mut timer = crate::speedrun::SpeedrunTimer::new().inspect_err(|e| log::warn!("[timer] {e}")).ok();
             loop {
-                let Ok((sources, size)) = this.update(cx, |p, cx| {
+                let Ok((sources, size, show_timer)) = this.update(cx, |p, cx| {
                     let sources: Vec<CaptureSource> = p.selected.iter().filter_map(Sel::capture).collect();
-                    (sources, store(cx).camera_size())
+                    (sources, store(cx).camera_size(), !store(cx).hide_timer)
                 }) else {
                     break;
                 };
@@ -1066,6 +1067,9 @@ impl SourcePicker {
                         Some((_, _, s)) => {
                             let mut out = s.clone();
                             lookoutex_core::overlay_camera(&mut out, &camera, size);
+                            if let Some(timer) = timer.as_mut().filter(|_| show_timer) {
+                                timer.draw(&mut out, Duration::ZERO);
+                            }
                             out
                         }
                         None => camera,

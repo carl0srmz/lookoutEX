@@ -1,5 +1,5 @@
-//! Records a timelapse to a local MP4: one frame every [`INTERVAL`], played
-//! back at [`FPS`].
+//! Records a timelapse to a local MP4: one frame every [`Setup::interval`],
+//! played back at [`FPS`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,19 +15,23 @@ use lookoutex_core::{CaptureSource, Core, overlay_camera};
 use parking_lot::Mutex;
 
 use crate::platform::camera::Camera;
+use crate::speedrun::SpeedrunTimer;
 
 pub const FPS: u64 = 30;
-pub const INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct Setup {
     pub sources: Vec<CaptureSource>,
     pub camera: Option<String>,
     pub camera_size: f32,
+    pub interval: Duration,
+    pub timer: bool,
 }
 
 #[derive(Default)]
 pub struct Status {
     pub frames: u64,
+    /// Time recorded, pauses excluded.
+    pub elapsed: Duration,
     /// The latest problem; cleared by the next good frame.
     pub error: Option<String>,
     /// The newest frame, until the UI takes it.
@@ -89,26 +93,40 @@ fn record(
         }
     }
     let mut writer: Option<Writer> = None;
+    let mut timer = if setup.timer { Some(SpeedrunTimer::new()?) } else { None };
+    let mut elapsed = Duration::ZERO;
+    let mut last = Instant::now();
+    let mut due = last;
     while !stop.load(Ordering::Relaxed) {
-        let started = Instant::now();
+        let now = Instant::now();
         if !paused.load(Ordering::Relaxed) {
-            match grab(core, camera, rt, setup) {
-                Ok((frame, problem)) => {
-                    if writer.is_none() {
-                        writer = Some(Writer::new(path, frame.width(), frame.height())?);
-                    }
-                    let w = writer.as_mut().expect("just made");
-                    w.push(&frame)?;
-                    let mut s = status.lock();
-                    s.frames = w.frames;
-                    s.error = problem;
-                    s.preview = Some(frame);
-                }
-                Err(e) => status.lock().error = Some(e),
-            }
+            elapsed += now - last;
         }
-        while started.elapsed() < INTERVAL && !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+        last = now;
+        status.lock().elapsed = elapsed;
+        if paused.load(Ordering::Relaxed) || now < due {
+            std::thread::sleep(due.saturating_duration_since(now).clamp(Duration::from_millis(5), Duration::from_millis(50)));
+            continue;
+        }
+        due = now + setup.interval;
+        match grab(core, camera, rt, setup) {
+            Ok((mut frame, problem)) => {
+                if let Some(timer) = &mut timer {
+                    timer.draw(&mut frame, elapsed);
+                }
+                if writer.is_none() {
+                    writer = Some(Writer::new(path, frame.width(), frame.height())?);
+                }
+                let w = writer.as_mut().expect("just made");
+                w.push(&frame)?;
+                let slow = (now.elapsed() > setup.interval * 3 / 2)
+                    .then(|| format!("This computer can only capture every {:.1}s.", now.elapsed().as_secs_f32()));
+                let mut s = status.lock();
+                s.frames = w.frames;
+                s.error = problem.or(slow);
+                s.preview = Some(frame);
+            }
+            Err(e) => status.lock().error = Some(e),
         }
     }
     match writer {
@@ -238,9 +256,9 @@ mod tests {
         let camera = Arc::new(Camera::new());
         let id = crate::platform::camera::list_devices().first().expect("a webcam").id.clone();
         let path = std::env::temp_dir().join(format!("lookoutex-cam-{}.mp4", std::process::id()));
-        let setup = Setup { sources: vec![], camera: Some(id), camera_size: 0.25 };
+        let setup = Setup { sources: vec![], camera: Some(id), camera_size: 0.25, interval: Duration::from_millis(500), timer: true };
         let recording = Recording::start(Core::new(|_| {}), camera, rt.handle().clone(), setup, path.clone());
-        std::thread::sleep(Duration::from_secs(9));
+        std::thread::sleep(Duration::from_secs(5));
         recording.stop();
         let done = loop {
             if let Some(done) = recording.status.lock().done.take() {
@@ -249,7 +267,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         assert_eq!(done, Ok(path.clone()));
-        assert!(recording.status.lock().frames >= 3);
+        assert!(recording.status.lock().frames >= 6);
         std::fs::remove_file(path).unwrap();
     }
 

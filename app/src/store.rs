@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_ID: &str = "lookoutex";
 
+/// The capture intervals on offer, slowest first.
+pub const INTERVALS_MS: [u64; 5] = [2000, 1000, 500, 200, 100];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedCast {
     pub token: String,
@@ -17,6 +20,8 @@ pub struct Persisted {
     pub saved_casts: Vec<SavedCast>,
     pub last_monitor_selection: Vec<u32>,
     pub camera_size: Option<f32>,
+    pub capture_interval_ms: Option<u64>,
+    pub hide_timer: bool,
 }
 
 fn path() -> std::path::PathBuf {
@@ -35,6 +40,10 @@ impl Persisted {
         if let Err(e) = result {
             log::warn!("[store] couldn't save: {e}");
         }
+    }
+
+    pub fn capture_interval_ms(&self) -> u64 {
+        self.capture_interval_ms.filter(|ms| INTERVALS_MS.contains(ms)).unwrap_or(2000)
     }
 
     /// Camera size as a fraction of the recording.

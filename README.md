@@ -2,7 +2,7 @@
 
 Records your screen and webcam to a timelapse MP4 on your own computer. No account, no server, no uploads.
 
-Pick a screen or window, optionally a camera too, then drag on the preview to size the camera. One frame is captured every 2 seconds and played back at 30 fps. Videos are saved to `~/Videos/LookoutEX/`.
+Pick a screen or window, optionally a camera too, then drag on the preview to size the camera. Frames are played back at 30 fps; choose how often one is captured, from every 2 seconds (60× speed) to every 0.1 seconds (3×, smoothest, bigger files). An optional LiveSplit timer ([livesplit-core](https://github.com/LiveSplit/livesplit-core), MIT/Apache-2.0) counts in the bottom-left corner, excluding pauses. Videos are saved to `~/Videos/LookoutEX/`.
 
 ## Build and install (Linux)
 
